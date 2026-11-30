@@ -1,0 +1,7 @@
+node_modules/
+.dsbot-worktrees/
+demo/
+docs/
+*.tmp
+*.log
+.DS_Store
