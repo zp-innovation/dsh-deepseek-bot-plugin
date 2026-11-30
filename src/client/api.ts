@@ -79,7 +79,7 @@ export function sendBotChat(
   botId: string,
   message: string,
   cwd?: string,
-): Promise<{ reply: BotChatMessage; snapshot: ControlTowerSnapshot }> {
+): Promise<{ reply: BotChatMessage; dispatchedRun?: RunRecord; snapshot: ControlTowerSnapshot }> {
   return requestJson(`${BASE}/chat/send`, {
     method: 'POST',
     body: JSON.stringify({ botId, message, cwd }),

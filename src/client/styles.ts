@@ -103,8 +103,10 @@ export const DEEPSEEK_BOT_CSS = `
 .dsbot-chat-workspace {
   flex: 1;
   min-height: 0;
+  overflow: hidden;
   display: grid;
   grid-template-columns: 272px minmax(0, 1fr);
+  grid-template-rows: minmax(0, 1fr);
 }
 
 @media (max-width: 820px) {
@@ -122,7 +124,8 @@ export const DEEPSEEK_BOT_CSS = `
   flex-direction: column;
   gap: 6px;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  scrollbar-gutter: stable;
 }
 
 .dsbot-chat-group-label {
@@ -163,6 +166,8 @@ export const DEEPSEEK_BOT_CSS = `
   flex-direction: column;
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  overflow: hidden;
   background: var(--dsw-alias-bg-base);
 }
 
@@ -177,11 +182,118 @@ export const DEEPSEEK_BOT_CSS = `
   border-bottom: 1px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.14));
 }
 
+/* Visible, mouse-draggable scrollbars across all plugin scroll regions */
+.dsbot-page {
+  --dsh-scrollbar-width: 10px;
+  --dsh-scrollbar-thumb: rgba(128, 128, 128, 0.36);
+  --dsh-scrollbar-thumb-hover: rgba(128, 128, 128, 0.62);
+}
+
+.dsbot-chat-stream::-webkit-scrollbar,
+.dsbot-chat-sidebar::-webkit-scrollbar,
+.dsbot-scroll::-webkit-scrollbar,
+.dsbot-timeline::-webkit-scrollbar,
+.dsbot-summary-box::-webkit-scrollbar {
+  width: 10px;
+  height: 10px;
+}
+
+.dsbot-chat-stream::-webkit-scrollbar-track,
+.dsbot-chat-sidebar::-webkit-scrollbar-track,
+.dsbot-scroll::-webkit-scrollbar-track,
+.dsbot-timeline::-webkit-scrollbar-track,
+.dsbot-summary-box::-webkit-scrollbar-track {
+  background: rgba(128, 128, 128, 0.06);
+  border-radius: 999px;
+}
+
+.dsbot-chat-stream::-webkit-scrollbar-thumb,
+.dsbot-chat-sidebar::-webkit-scrollbar-thumb,
+.dsbot-scroll::-webkit-scrollbar-thumb,
+.dsbot-timeline::-webkit-scrollbar-thumb,
+.dsbot-summary-box::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.38);
+  border-radius: 999px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.dsbot-chat-stream::-webkit-scrollbar-thumb:hover,
+.dsbot-chat-sidebar::-webkit-scrollbar-thumb:hover,
+.dsbot-scroll::-webkit-scrollbar-thumb:hover,
+.dsbot-timeline::-webkit-scrollbar-thumb:hover,
+.dsbot-summary-box::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.65);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+.dsbot-chat-stream-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
 .dsbot-chat-stream {
   flex: 1;
   min-height: 0;
-  overflow: auto;
-  padding: 20px 24px;
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-gutter: stable;
+  padding: 20px 24px 36px;
+}
+
+.dsbot-scroll-bottom-btn {
+  position: absolute;
+  right: 22px;
+  bottom: 14px;
+  z-index: 12;
+  width: 34px;
+  height: 34px;
+  border-radius: 999px;
+  border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.28));
+  background: var(--dsw-alias-bg-base, #fff);
+  color: var(--dsw-alias-label-primary);
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.14);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  transition: transform 120ms ease, background 120ms ease;
+}
+
+.dsbot-scroll-bottom-btn:hover {
+  transform: translateY(-1px);
+  background: var(--dsw-alias-interactive-bg-hover, rgba(128, 128, 128, 0.12));
+}
+
+.dsbot-live-progress-banner {
+  margin-bottom: 12px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 36%, transparent);
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 7%, var(--dsw-alias-bg-base));
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.dsbot-live-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
+.dsbot-step-chip {
+  font-size: 11px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-1, rgba(128, 128, 128, 0.1));
+  border: 1px solid var(--dsw-alias-border-l3, rgba(128, 128, 128, 0.2));
+  color: var(--dsw-alias-label-secondary);
 }
 
 .dsbot-chat-column {
@@ -307,10 +419,20 @@ export const DEEPSEEK_BOT_CSS = `
 }
 
 /* ===== 2. 调度全景 & 名册滚动容器 ===== */
+.dsbot-scroll-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
 .dsbot-scroll {
   flex: 1;
   min-height: 0;
-  overflow: auto;
+  overflow-y: auto;
+  overflow-x: hidden;
   scrollbar-gutter: stable;
 }
 

@@ -65,7 +65,10 @@ export class TaskDispatcher {
       const total = bot.stats.totalAssigned
       const successRate = total > 0 ? bot.stats.succeeded / total : 0.8
 
-      const score = matched.length * 20 + freeRatio * 6 + successRate * 3 + (botCaps.has('general') ? 1 : 0)
+      const taskNeedsReview = reqCaps.some((c) => ['test', 'review', 'qa', 'security', 'verification', 'audit'].includes(c))
+      const isPureReviewer = botCaps.has('review') && !botCaps.has('code') && !botCaps.has('research')
+      const mismatchPenalty = matched.length === 0 && reqCaps.length > 0 && isPureReviewer && !taskNeedsReview ? -5 : 0
+      const score = matched.length * 20 + freeRatio * 6 + successRate * 3 + (botCaps.has('general') ? 1 : 0) + mismatchPenalty
       if (!best || score > best.score) {
         best = { bot, score, matched, active }
       }

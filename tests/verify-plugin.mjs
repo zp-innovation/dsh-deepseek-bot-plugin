@@ -46,6 +46,7 @@ const clientMod = registered.factory((id) => {
     const stub = () => null
     return {
       Button: stub,
+      IconChevronDownOutlineRegular: stub,
       IconPlusOutlineRegular: stub,
       IconRefreshOutlineRegular: stub,
       IconStopFillRegular: stub,
@@ -89,6 +90,9 @@ const hostMod = await import(pathToFileURL(path.join(root, 'lib/index.js')).href
 
 // Create a real temp Git repository so worktree isolation is exercised cleanly
 const gitRepoDir = path.join(tmpDir, 'sample-git-project')
+const erpRepoDir = path.join(tmpDir, 'sample-erp-project')
+fs.mkdirSync(erpRepoDir, { recursive: true })
+fs.writeFileSync(path.join(erpRepoDir, 'package.json'), '{"name":"erp"}\n')
 fs.mkdirSync(gitRepoDir, { recursive: true })
 function gitExec(args) {
   const r = spawnSync('git', args, { cwd: gitRepoDir, encoding: 'utf8' })
@@ -121,6 +125,12 @@ const fakeMasterAgent = {
         return [{
           type: 'assistant/message',
           data: { stream: [], message: { content: [{ type: 'text', text: '总 Bot 已完成验收：DAG 依赖与返工门禁均通过。' }] } },
+        }]
+      }
+      if (lastPrompt.includes('触发过滤拦截测试')) {
+        return [{
+          type: 'assistant/message',
+          data: { stream: [], message: { content: [{ type: 'text', text: "This request was blocked by Gemini's filters. Please try rephrasing." }] } },
         }]
       }
       if (lastPrompt.includes('超时测试目标')) {
@@ -179,7 +189,7 @@ const chatAgents = new Map()
 const mockHostCtx = {
   get(key) {
     if (key === 'homePaths') return { home: dshHome }
-    if (key === 'workspaceRegistry') return { list: () => [{ id: 'ws1', title: 'sample-git', path: gitRepoDir }] }
+    if (key === 'workspaceRegistry') return { list: () => [{ id: 'ws1', title: 'sample-git', path: gitRepoDir }, { id: 'ws2', title: 'sample-erp', path: erpRepoDir }] }
     if (key === 'agentDefaultModel') return { currentSelection: () => ({ provider: 'magpie', model: 'loomy/DeepSeek-V4.1-Flash' }) }
     if (key === 'llm') {
       return {
@@ -193,25 +203,40 @@ const mockHostCtx = {
       return {
         async create() {
           chatSessionCounter += 1
-          return { sessionId: chatSessionCounter <= 2 ? 'sess_master_' + chatSessionCounter : 'sess_chat_' + chatSessionCounter }
+          // Master run sessions: 1,2,3 (C,D,D3), 6 (F), 7 (G), plus post-run aggregation in H (9)
+          const isMasterForRun = chatSessionCounter <= 3 || chatSessionCounter === 6 || chatSessionCounter === 7 || chatSessionCounter >= 9
+          return { sessionId: isMasterForRun ? 'sess_master_' + chatSessionCounter : 'sess_chat_' + chatSessionCounter }
         },
         async resolveAgent(sid) {
           if (sid.startsWith('sess_master_')) return { agent: fakeMasterAgent }
           if (!chatAgents.has(sid)) {
             let slowChat = false
+            const evs = []
             chatAgents.set(sid, {
               session: {
                 snapshotEvents() {
-                  return [{
-                    type: 'assistant/message',
-                    data: { stream: [], message: { content: [{ type: 'text', text: slowChat ? '流式输出片段...' : '收到消息：' + lastChatPrompt.slice(-24) }] } },
-                  }]
+                  return evs
                 },
               },
               model: { select() {} },
               followup(msg) {
                 lastChatPrompt = msg.content[0].text
                 slowChat = lastChatPrompt.includes('SLOW_STREAM')
+                if (slowChat) {
+                  evs.push({ type: 'step/start', data: { turn: 1, step: 2 } })
+                  evs.push({ type: 'tool/call', data: { turn: 1, step: 2, callId: 'c1', name: 'bash', arguments: '{}' } })
+                }
+                const replyText = slowChat
+                  ? '流式输出片段...'
+                  : lastChatPrompt.includes('执行ERP阶段二')
+                    ? '收到，已拆解并移交调度。\n[[DISPATCH_RUN:' + JSON.stringify({ goal: 'ERP 阶段二性能优化', cwd: erpRepoDir, isolateWorktree: false, autoVerify: false, tasks: [{ title: '品牌筛选闭环', description: '补发 brand 参数', requiredCapabilities: ['code', 'python'] }, { title: 'QA复核', description: '复测阶段二', requiredCapabilities: ['test', 'review'], dependsOn: [0] }] }) + ']]'
+                    : lastChatPrompt.includes('ERP')
+                      ? '已分析 ' + erpRepoDir + ' 订单列表，如需继续请指示：执行阶段二（SQL聚合与品牌筛选）'
+                      : '收到消息：' + lastChatPrompt.slice(-24)
+                evs.push({
+                  type: 'assistant/message',
+                  data: { stream: [], message: { content: [{ type: 'text', text: replyText }] } },
+                })
               },
               async whenIdle() {
                 if (slowChat) await new Promise((r) => setTimeout(r, 4000))
@@ -443,13 +468,81 @@ try {
     message: 'SLOW_STREAM 请长篇输出',
     cwd: gitRepoDir,
   })
-  await new Promise((r) => setTimeout(r, 150))
+  await new Promise((r) => setTimeout(r, 320))
+  const liveSnap = await callRoute('/api/deepseek-bot/snapshot')
+  assert.ok(liveSnap.liveChats[added.bot.id], 'Active chat must expose liveChats progress!')
+  assert.ok(liveSnap.liveChats[added.bot.id].activity.includes('bash'), 'liveChats activity must report active tool!')
+  assert.ok(liveSnap.liveChats[added.bot.id].steps.some((x) => x.includes('bash')))
   const abortRes = await callRoute('/api/deepseek-bot/chat/abort', 'POST', { botId: added.bot.id })
   assert.equal(abortRes.aborted, true)
   const slowDone = await slowPromise
   assert.ok(slowDone.reply.text.includes('已停止生成'))
 
   await callRoute('/api/deepseek-bot/chat/clear', 'POST', { botId: added.bot.id })
+
+  // F. Verify dispatch-from-chat injects chat context and aligns workspace from defaultCwd -> erpRepoDir
+  await callRoute('/api/deepseek-bot/chat/send', 'POST', {
+    botId: 'bot-master',
+    message: '分析 ERP 订单列表',
+    cwd: gitRepoDir,
+  })
+  const promptCountBeforeChatRun = masterPrompts.length
+  const chatRunRes = await callRoute('/api/deepseek-bot/runs/start', 'POST', {
+    goal: '执行阶段二',
+    cwd: gitRepoDir,
+    sourceChatBotId: 'bot-master',
+    isolateWorktree: false,
+    autoVerify: false,
+  })
+  assert.equal(chatRunRes.run.cwd, erpRepoDir, 'Dispatch from chat must align defaultCwd to chat-discussed workspace!')
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 60))
+    const s = await callRoute('/api/deepseek-bot/snapshot')
+    if (s.runs[0]?.status === 'completed') break
+  }
+  const chatPlanPrompt = masterPrompts[promptCountBeforeChatRun]
+  assert.ok(chatPlanPrompt.includes('[来源对话上下文'), 'Planning prompt must carry source chat context!')
+  assert.ok(chatPlanPrompt.includes('SQL聚合与品牌筛选'), 'Planning prompt must include recent Master Bot chat summary!')
+  await callRoute('/api/deepseek-bot/chat/clear', 'POST', { botId: 'bot-master' })
+
+  // G. Verify upstream filter block fails Run instead of false SUCCEEDED
+  await callRoute('/api/deepseek-bot/runs/start', 'POST', {
+    goal: '触发过滤拦截测试',
+    cwd: gitRepoDir,
+    isolateWorktree: false,
+    autoVerify: false,
+  })
+  let filterSnap = null
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 60))
+    filterSnap = await callRoute('/api/deepseek-bot/snapshot')
+    if (filterSnap.runs[0]?.status === 'failed') break
+  }
+  assert.equal(filterSnap.runs[0].status, 'failed', 'Filter-blocked planning must mark run as failed!')
+
+  // H. Verify Master Bot chat [[DISPATCH_RUN:...]] interception -> auto-launches Run with prePlannedTasks & posts completion back to chat
+  const chatDispatchRes = await callRoute('/api/deepseek-bot/chat/send', 'POST', {
+    botId: 'bot-master',
+    message: '执行ERP阶段二',
+    cwd: gitRepoDir,
+  })
+  assert.ok(chatDispatchRes.dispatchedRun, 'Master chat DISPATCH_RUN directive must start a Run!')
+  assert.equal(chatDispatchRes.dispatchedRun.cwd, erpRepoDir)
+  assert.ok(chatDispatchRes.reply.dispatchedRunId === chatDispatchRes.dispatchedRun.id)
+  assert.ok(!chatDispatchRes.reply.text.includes('[[DISPATCH_RUN:'), 'Raw directive marker must be stripped from visible chat reply!')
+  assert.ok(chatDispatchRes.reply.text.includes('已真正派兵给团队执行'))
+  let hSnap = null
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 60))
+    hSnap = await callRoute('/api/deepseek-bot/snapshot')
+    const r = hSnap.runs.find((x) => x.id === chatDispatchRes.dispatchedRun.id)
+    if (r?.status === 'completed') break
+  }
+  const hRun = hSnap.runs.find((x) => x.id === chatDispatchRes.dispatchedRun.id)
+  assert.equal(hRun.status, 'completed')
+  const hTasks = hSnap.tasks.filter((t) => t.runId === hRun.id)
+  assert.equal(hTasks.length, 2)
+  assert.ok((hSnap.chats['bot-master'] || []).some((m) => m.dispatchedRunId === hRun.id && m.text.includes('团队任务已完成验收')), 'Completion summary must feed back into Commander chat!')
 
   console.log('ALL PHASE 2 VERIFICATION CHECKS PASSED!')
 } finally {

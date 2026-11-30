@@ -135,7 +135,7 @@ export function apply(ctx: Context): void {
     const body = await readJsonBody<{ botId: string; message: string; cwd?: string }>(req)
     if (!body?.botId || !body?.message) throw new Error('缺少 botId 或 message')
     const res = await orchestrator.chatWithBot(body.botId, body.message, body.cwd)
-    return jsonOk({ reply: res.reply, snapshot: await snap() })
+    return jsonOk({ reply: res.reply, ...(res.dispatchedRun ? { dispatchedRun: res.dispatchedRun } : {}), snapshot: await snap() })
   })
 
   registerRoute(`${BASE_API}/chat/abort`, ['POST'], async (req) => {

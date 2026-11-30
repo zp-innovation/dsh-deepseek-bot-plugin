@@ -46,7 +46,7 @@ export interface CreateTaskBlueprint {
 const MAX_RUNS = 80
 const MAX_TASKS = 500
 const MAX_EVENTS = 400
-const DEFAULT_TASK_TIMEOUT_MS = 5 * 60 * 1000
+const DEFAULT_TASK_TIMEOUT_MS = 8 * 60 * 1000
 
 function nowMs(): number {
   return Date.now()
@@ -59,10 +59,10 @@ function defaultBots(ts: number): BotProfile[] {
       name: '总 Bot · Commander',
       role: 'master',
       parentBotId: null,
-      description: '全局总控大脑：接收用户目标、拆解带依赖的 DAG 任务清单、维护项目长期记忆并汇总验收。',
+      description: '全局总控大脑：只读研判需求、拆解带依赖的 DAG 任务清单并派兵给下属任务 Bot，严禁越权自己编写业务代码。',
       capabilities: ['planning', 'architecture', 'aggregation', 'governance'],
       systemPrompt:
-        '你是整个团队的总 Bot（Commander）。你负责根据项目长期记忆，将用户目标拆解为带前置依赖（dependsOn）和验证标准的原子任务，并在所有任务 Bot 完成后验收汇总。',
+        '你是整个团队的总 Bot（Commander）。你只负责只读分析、拆解带前置依赖（dependsOn）和验证标准的原子任务并派发给下属任务 Bot，严禁在对话中亲自修改业务代码或替代任务 Bot 执行开发。',
       maxConcurrency: 4,
       enabled: true,
       builtIn: true,
@@ -434,6 +434,13 @@ export class BotControlStore {
     return { ...entry }
   }
 
+  getChatMessages(botId: string, limit = 8): BotChatMessage[] {
+    const list = this.state.chats?.[botId] ?? []
+    if (limit <= 0) return list.map((m) => ({ ...m }))
+    return list.slice(-limit).map((m) => ({ ...m }))
+  }
+
+
   clearBotChat(botId: string): void {
     if (this.state.chats) delete this.state.chats[botId]
     const bot = this.state.bots.find((b) => b.id === botId)
@@ -498,6 +505,7 @@ export class BotControlStore {
       requireApproval?: boolean
       taskTimeoutMs?: number
       tokenBudget?: number
+      sourceChatBotId?: string
     },
   ): RunRecord {
     const ts = nowMs()
@@ -507,6 +515,7 @@ export class BotControlStore {
       cwd,
       masterBotId: MASTER_BOT_ID,
       dispatcherBotId: DISPATCHER_BOT_ID,
+      ...(opts?.sourceChatBotId ? { sourceChatBotId: opts.sourceChatBotId } : {}),
       isolateWorktree: Boolean(opts?.isolateWorktree),
       autoVerify: Boolean(opts?.autoVerify),
       requireApproval: Boolean(opts?.requireApproval),
@@ -532,7 +541,7 @@ export class BotControlStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, 'status' | 'masterSessionId' | 'finalReport' | 'error' | 'finishedAt' | 'tokenUsage'>>,
+    patch: Partial<Pick<RunRecord, 'status' | 'masterSessionId' | 'liveActivity' | 'finalReport' | 'error' | 'finishedAt' | 'tokenUsage'>>,
   ): RunRecord {
     const run = this.state.runs.find((r) => r.id === runId)
     if (!run) throw new Error(`未找到 Run: ${runId}`)
@@ -658,10 +667,12 @@ export class BotControlStore {
     return { ...task }
   }
 
-  setTaskLiveOutput(taskId: string, text: string): void {
+  setTaskLiveProgress(taskId: string, progress: { output?: string; activity?: string; steps?: string[] }): void {
     const task = this.state.tasks.find((t) => t.id === taskId)
     if (!task || task.status !== 'RUNNING') return
-    task.liveOutput = text.slice(-1500)
+    if (progress.output !== undefined) task.liveOutput = progress.output.slice(-1500)
+    if (progress.activity !== undefined) task.liveActivity = progress.activity
+    if (progress.steps !== undefined) task.liveSteps = progress.steps.slice(-6)
   }
 
   bumpBotStat(botId: string, kind: 'assigned' | 'succeeded' | 'failed'): void {

@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Button,
+  IconChevronDownOutlineRegular,
   IconPlusOutlineRegular,
   IconRefreshOutlineRegular,
   IconStopFillRegular,
@@ -177,10 +178,21 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
   const [chatBotId, setChatBotId] = useState<string>('bot-master')
   const [chatInput, setChatInput] = useState('')
   const [sendingChat, setSendingChat] = useState(false)
+  const chatStreamRef = useRef<HTMLDivElement | null>(null)
   const chatEndRef = useRef<HTMLDivElement | null>(null)
+  const [showScrollBottom, setShowScrollBottom] = useState(false)
+  const stickToBottomRef = useRef(true)
+  const boardScrollRef = useRef<HTMLDivElement | null>(null)
+  const [showBoardScrollBottom, setShowBoardScrollBottom] = useState(false)
 
   const [goal, setGoal] = useState('')
-  const [selectedCwd, setSelectedCwd] = useState('')
+  const [selectedCwd, setSelectedCwd] = useState(() => {
+    try {
+      return typeof window !== 'undefined' ? window.localStorage.getItem('dsbot:selectedCwd') || '' : ''
+    } catch {
+      return ''
+    }
+  })
   const [preferredBotId, setPreferredBotId] = useState('')
   const [isolateWorktree, setIsolateWorktree] = useState(true)
   const [autoVerify, setAutoVerify] = useState(true)
@@ -201,7 +213,12 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
       const next = await fetchSnapshot()
       setSnapshot(next)
       setError(null)
-      setSelectedCwd((prev) => prev || next.engine.defaultCwd)
+      setSelectedCwd((prev) => {
+        if (prev && (!next.engine.workspaces.length || next.engine.workspaces.some((w) => w.path === prev))) {
+          return prev
+        }
+        return prev || next.engine.defaultCwd
+      })
       setSelectedRunId((prev) => {
         if (prev && next.runs.some((r) => r.id === prev)) return prev
         return next.runs[0]?.id ?? null
@@ -272,11 +289,74 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
     return snapshot.chats?.[activeChatBot.id] ?? []
   }, [snapshot, activeChatBot])
 
-  useEffect(() => {
-    if (tab === 'chat') {
-      chatEndRef.current?.scrollIntoView({ behavior: 'smooth' })
+  const updateScrollState = useCallback(() => {
+    const el = chatStreamRef.current
+    if (!el) return
+    const distanceToBottom = el.scrollHeight - el.scrollTop - el.clientHeight
+    const atBottom = distanceToBottom <= 64
+    stickToBottomRef.current = atBottom
+    setShowScrollBottom(!atBottom && el.scrollHeight > el.clientHeight + 80)
+  }, [])
+
+  const scrollToBottom = useCallback((behavior: ScrollBehavior = 'smooth') => {
+    const el = chatStreamRef.current
+    if (el) {
+      el.scrollTo({ top: el.scrollHeight, behavior })
+      stickToBottomRef.current = true
+      setShowScrollBottom(false)
+    } else {
+      chatEndRef.current?.scrollIntoView({ behavior })
     }
-  }, [tab, activeChatMessages.length, sendingChat])
+  }, [])
+
+  const activeLiveChat = activeChatBot ? snapshot?.liveChats?.[activeChatBot.id] : undefined
+
+  const activeBotWork = useMemo(() => {
+    if (!snapshot || !activeChatBot) return { runs: [] as RunRecord[], tasks: [] as TaskRecord[] }
+    const activeRuns = snapshot.runs.filter(
+      (r) => r.status === 'planning' || r.status === 'running' || r.status === 'aggregating',
+    )
+    if (activeChatBot.role === 'master') {
+      return {
+        runs: activeRuns,
+        tasks: snapshot.tasks.filter(
+          (t) => t.status === 'RUNNING' || t.status === 'VERIFYING' || t.status === 'WAIT_APPROVAL',
+        ),
+      }
+    }
+    if (activeChatBot.role === 'dispatcher') {
+      return {
+        runs: activeRuns,
+        tasks: snapshot.tasks.filter(
+          (t) => t.status === 'QUEUED' || t.status === 'DISPATCHED' || t.status === 'BLOCKED',
+        ),
+      }
+    }
+    return {
+      runs: activeRuns.filter((r) =>
+        snapshot.tasks.some(
+          (t) =>
+            t.runId === r.id &&
+            t.assignedToBotId === activeChatBot.id &&
+            (t.status === 'DISPATCHED' || t.status === 'RUNNING' || t.status === 'VERIFYING' || t.status === 'WAIT_APPROVAL'),
+        ),
+      ),
+      tasks: snapshot.tasks.filter(
+        (t) =>
+          t.assignedToBotId === activeChatBot.id &&
+          (t.status === 'DISPATCHED' || t.status === 'RUNNING' || t.status === 'VERIFYING' || t.status === 'WAIT_APPROVAL'),
+      ),
+    }
+  }, [snapshot, activeChatBot])
+
+  useEffect(() => {
+    if (tab !== 'chat') return
+    if (stickToBottomRef.current) {
+      scrollToBottom('auto')
+    } else {
+      updateScrollState()
+    }
+  }, [tab, activeChatBot?.id, activeChatMessages.length, activeLiveChat?.text, activeLiveChat?.activity, activeBotWork.tasks.length, sendingChat, scrollToBottom, updateScrollState])
 
   const currentRun = useMemo(() => {
     if (!snapshot || snapshot.runs.length === 0) return null
@@ -289,6 +369,7 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
   }, [snapshot, currentRun])
 
   const openChatWith = (botId: string) => {
+    stickToBottomRef.current = true
     setChatBotId(botId)
     setTab('chat')
   }
@@ -296,13 +377,17 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
   const handleSendChat = async (overrideText?: string) => {
     const text = (overrideText ?? chatInput).trim()
     if (!activeChatBot || !text || sendingChat) return
+    stickToBottomRef.current = true
     setSendingChat(true)
     setError(null)
     if (!overrideText) setChatInput('')
     try {
       const res = await sendBotChat(activeChatBot.id, text, selectedCwd || undefined)
       setSnapshot(res.snapshot)
-    } catch (err) {
+      if (res.dispatchedRun) {
+        setSelectedRunId(res.dispatchedRun.id)
+        setNotice(`「${activeChatBot.name}」已将指令拆解并派发团队执行（Run: ${res.dispatchedRun.id}），可切换至「任务调度看板」查看实时进度。`)
+      }
       setError(err instanceof Error ? err.message : String(err))
       if (!overrideText) setChatInput(text)
     } finally {
@@ -321,6 +406,7 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
         goal: text,
         cwd: selectedCwd || undefined,
         preferredBotId: preferred,
+        sourceChatBotId: activeChatBot?.id,
         isolateWorktree,
         autoVerify,
         requireApproval,
@@ -777,8 +863,87 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                   </div>
                 </div>
 
-                <div className="dsbot-chat-stream">
-                  <div className="dsbot-chat-column">
+                <div className="dsbot-chat-stream-wrap">
+                  <div
+                    ref={chatStreamRef}
+                    className="dsbot-chat-stream"
+                    onScroll={updateScrollState}
+                  >
+                    <div className="dsbot-chat-column">
+                      {(activeBotWork.runs.length > 0 || activeBotWork.tasks.length > 0) && (
+                        <div className="dsbot-live-progress-banner">
+                          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 8, fontWeight: 600 }}>
+                              <StateDot state="ongoing" />
+                              <span>
+                                {activeChatBot.role === 'master'
+                                  ? `总 Bot 正在统筹 ${activeBotWork.runs.length} 个团队任务`
+                                  : activeChatBot.role === 'dispatcher'
+                                    ? `分配 Bot 正在调度 ${activeBotWork.tasks.length} 个待派发任务`
+                                    : `「${activeChatBot.name}」正在执行 ${activeBotWork.tasks.length} 个任务`}
+                              </span>
+                            </span>
+                            <Button size="sm" variant="outline" onClick={() => setTab('dispatch')}>
+                              查看调度看板 →
+                            </Button>
+                          </div>
+
+                          {activeChatBot.role === 'master' && activeBotWork.runs.map((run) => {
+                            const runTasks = (snapshot?.tasks ?? []).filter((t) => t.runId === run.id)
+                            const doneCount = runTasks.filter((t) => t.status === 'SUCCEEDED').length
+                            return (
+                              <div key={run.id} className="dsbot-task-card" style={{ padding: '10px 12px' }}>
+                                <div className="dsbot-task-top">
+                                  <span style={{ fontWeight: 600 }}>目标：{run.goal}</span>
+                                  <Tag tone="info">
+                                    {runStatusLabel(run.status)} · {doneCount}/{runTasks.length}
+                                  </Tag>
+                                </div>
+                                {run.liveActivity && (
+                                  <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+                                    当前动作：{run.liveActivity}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+
+                          {activeBotWork.tasks.map((task) => {
+                            const assignee = task.assignedToBotId ? botMap.get(task.assignedToBotId) : undefined
+                            return (
+                              <div key={task.id} className="dsbot-task-card" style={{ padding: '10px 12px' }}>
+                                <div className="dsbot-task-top">
+                                  <span className="dsbot-task-title">
+                                    <StateDot state={taskStatusDot(task.status)} />
+                                    <span>{task.title}</span>
+                                  </span>
+                                  <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                    {assignee && <Tag tone="neutral">{assignee.name}</Tag>}
+                                    <Tag tone={taskStatusTone(task.status)}>{task.status}</Tag>
+                                  </div>
+                                </div>
+                                {task.liveActivity && (
+                                  <div style={{ fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
+                                    进度：{task.liveActivity}
+                                  </div>
+                                )}
+                                {task.liveSteps && task.liveSteps.length > 0 && (
+                                  <div className="dsbot-live-steps">
+                                    {task.liveSteps.map((st, idx) => (
+                                      <span key={idx} className="dsbot-step-chip">{st}</span>
+                                    ))}
+                                  </div>
+                                )}
+                                {task.liveOutput && (
+                                  <div className="dsbot-summary-box" style={{ maxHeight: 110 }}>
+                                    {task.liveOutput}
+                                  </div>
+                                )}
+                              </div>
+                            )
+                          })}
+                        </div>
+                      )}
                     {activeChatMessages.length === 0 ? (
                       <div className="dsbot-chat-empty-hero">
                         <h2 style={{ margin: 0, fontSize: 18, fontWeight: 600 }}>
@@ -830,37 +995,78 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                             </div>
                             <div className="dsbot-msg-bot-card">
                               <MarkdownText text={m.text} labels={MARKDOWN_LABELS} />
+                              {m.dispatchedRunId && (
+                                <div style={{ marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--dsw-alias-border-subtle)', display: 'flex', justifyContent: 'flex-end' }}>
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    onClick={() => {
+                                      setSelectedRunId(m.dispatchedRunId!)
+                                      setTab('dispatch')
+                                    }}
+                                  >
+                                    查看任务调度看板 ({m.dispatchedRunId}) →
+                                  </Button>
+                                </div>
+                              )}
                             </div>
                           </div>
                         ),
                       )
                     )}
 
-                    {(sendingChat || snapshot?.liveChats?.[activeChatBot.id]) && (
+                    {(sendingChat || activeLiveChat) && (
                       <div className="dsbot-msg-bot-row">
-                        <div className="dsbot-msg-meta">{activeChatBot.name} 正在实时输出...</div>
+                        <div className="dsbot-msg-meta">
+                          <StateDot state="ongoing" />
+                          <span>{activeChatBot.name}</span>
+                          <span>·</span>
+                          <span>{activeLiveChat?.activity || '正在处理并调用模型...'}</span>
+                        </div>
                         <div className="dsbot-msg-bot-card">
-                          {snapshot?.liveChats?.[activeChatBot.id]?.text ? (
+                          {activeLiveChat?.steps && activeLiveChat.steps.length > 0 && (
+                            <div className="dsbot-live-steps" style={{ marginBottom: activeLiveChat.text ? 10 : 0 }}>
+                              {activeLiveChat.steps.map((st, idx) => (
+                                <span key={idx} className="dsbot-step-chip">{st}</span>
+                              ))}
+                            </div>
+                          )}
+                          {activeLiveChat?.text ? (
                             <MarkdownText
-                              text={snapshot.liveChats[activeChatBot.id].text}
+                              text={activeLiveChat.text}
                               streaming
                               labels={MARKDOWN_LABELS}
                             />
                           ) : (
-                            <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>正在思考并准备回复...</span>
+                            <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>
+                              {activeLiveChat?.activity || '正在思考并准备回复，请稍候...'}
+                            </span>
                           )}
                         </div>
                       </div>
                     )}
-                    <div ref={chatEndRef} />
+                      <div ref={chatEndRef} />
+                    </div>
                   </div>
+
+                  {showScrollBottom && (
+                    <button
+                      type="button"
+                      className="dsbot-scroll-bottom-btn"
+                      onClick={() => scrollToBottom('smooth')}
+                      title="快速到达底部"
+                      aria-label="快速到达底部"
+                    >
+                      <IconChevronDownOutlineRegular size={16} />
+                    </button>
+                  )}
                 </div>
 
                 <div className="dsbot-chat-composer-wrap">
                   <div className="dsbot-chat-composer-box">
                     <textarea
                       className="dsbot-chat-input"
-                      placeholder={`给「${activeChatBot.name}」发消息（Enter 发送，Shift+Enter 换行）...`}
+                      placeholder={activeChatBot.role === 'master' ? `给「${activeChatBot.name}」发消息：只读分析或直接下达执行指令自动派兵团队（Enter 发送，Shift+Enter 换行）...` : `给「${activeChatBot.name}」发消息（Enter 发送，Shift+Enter 换行）...`}
                       value={chatInput}
                       onChange={(e) => setChatInput(e.target.value)}
                       onKeyDown={(e) => {
@@ -874,14 +1080,18 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
                         <select
                           className="dsbot-select"
-                          style={{ height: 30, fontSize: 12, maxWidth: 240 }}
+                          style={{ height: 30, fontSize: 12, maxWidth: 280 }}
                           value={selectedCwd}
-                          onChange={(e) => setSelectedCwd(e.target.value)}
-                          title="关联工作目录"
+                          onChange={(e) => {
+                            const v = e.target.value
+                            setSelectedCwd(v)
+                            try { if (typeof window !== 'undefined') window.localStorage.setItem('dsbot:selectedCwd', v) } catch {}
+                          }}
+                          title={`关联工作目录：${selectedCwd || snapshot?.engine.defaultCwd || ''}`}
                         >
                           {snapshot?.engine.workspaces.map((ws) => (
                             <option key={ws.id} value={ws.path}>
-                              工作区：{ws.title}
+                              工作区：{ws.title} ({ws.path})
                             </option>
                           ))}
                           {(!snapshot?.engine.workspaces.length || !snapshot.engine.workspaces.some((w) => w.path === selectedCwd)) && (
@@ -977,8 +1187,18 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
           </section>
         </div>
       ) : (
-        <div className="dsbot-scroll">
-          <div className="dsbot-container">
+        <div className="dsbot-scroll-wrap">
+          <div
+            ref={boardScrollRef}
+            className="dsbot-scroll"
+            onScroll={() => {
+              const el = boardScrollRef.current
+              if (!el) return
+              const dist = el.scrollHeight - el.scrollTop - el.clientHeight
+              setShowBoardScrollBottom(dist > 64 && el.scrollHeight > el.clientHeight + 80)
+            }}
+          >
+            <div className="dsbot-container">
             {tab === 'dispatch' ? (
               <>
                 {/* 三层角色矩阵 */}
@@ -1064,7 +1284,11 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                     <select
                       className="dsbot-select"
                       value={selectedCwd}
-                      onChange={(e) => setSelectedCwd(e.target.value)}
+                      onChange={(e) => {
+                        const v = e.target.value
+                        setSelectedCwd(v)
+                        try { if (typeof window !== 'undefined') window.localStorage.setItem('dsbot:selectedCwd', v) } catch {}
+                      }}
                       title="选择工作目录"
                       style={{ minWidth: 220, flex: 1 }}
                     >
@@ -1426,7 +1650,19 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                 })}
               </div>
             )}
+            </div>
           </div>
+          {showBoardScrollBottom && (
+            <button
+              type="button"
+              className="dsbot-scroll-bottom-btn"
+              onClick={() => boardScrollRef.current?.scrollTo({ top: boardScrollRef.current.scrollHeight, behavior: 'smooth' })}
+              title="快速到达底部"
+              aria-label="快速到达底部"
+            >
+              <IconChevronDownOutlineRegular size={16} />
+            </button>
+          )}
         </div>
       )}
 

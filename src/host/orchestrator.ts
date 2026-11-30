@@ -1,5 +1,7 @@
 import { spawn } from 'node:child_process'
+import fs from 'node:fs'
 import os from 'node:os'
+import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import type { Context } from '@deepseek-ai/cordis'
 import type {
@@ -36,6 +38,7 @@ interface ActiveRunControllers {
   masterAbort: AbortController
   taskAborts: Map<string, AbortController>
   preferredBotId?: string
+  prePlannedTasks?: CreateTaskBlueprint[]
 }
 
 interface ActiveChatController {
@@ -96,6 +99,57 @@ function extractFinalAssistantBlocks(events: readonly unknown[]): readonly Conte
   return joined.length > 0 ? [{ type: 'text', text: joined }] : undefined
 }
 
+function extractLiveProgress(
+  events: readonly unknown[],
+  startOffset = 0,
+): { text: string; activity: string; steps: string[] } {
+  const slice = events.slice(startOffset)
+  const text = blocksToText(extractFinalAssistantBlocks(slice))
+  let currentStep = 0
+  const steps: string[] = []
+  let activeTool: string | undefined
+  const callNames = new Map<string, string>()
+
+  for (const ev of slice) {
+    if (!ev || typeof ev !== 'object') continue
+    const e = ev as { type?: string; data?: Record<string, unknown> }
+    if (e.type === 'step/start') {
+      const n = Number(e.data?.step)
+      if (Number.isFinite(n)) currentStep = n
+    } else if (e.type === 'tool/call') {
+      const toolName = String(e.data?.name || 'tool')
+      const callId = String(e.data?.callId || '')
+      if (callId) callNames.set(callId, toolName)
+      activeTool = toolName
+      steps.push(`执行工具：${toolName}`)
+    } else if (e.type === 'tool/result') {
+      const msg = e.data?.message as { toolCallId?: string; isError?: boolean } | undefined
+      const callId = String(msg?.toolCallId || '')
+      const doneName = callNames.get(callId)
+      if (doneName && activeTool === doneName) activeTool = undefined
+    }
+  }
+
+  let activity = ''
+  if (activeTool) {
+    activity = currentStep > 0
+      ? `第 ${currentStep} 步 · 正在调用工具 ${activeTool}...`
+      : `正在调用工具 ${activeTool}...`
+  } else if (text) {
+    activity = currentStep > 0 ? `第 ${currentStep} 步 · 正在生成回复...` : '正在生成回复...'
+  } else if (currentStep > 0) {
+    activity = `第 ${currentStep} 步 · 正在思考规划...`
+  } else {
+    activity = '正在连接模型思考...'
+  }
+
+  return {
+    text,
+    activity,
+    steps: steps.slice(-6),
+  }
+}
+
 function extractTokenUsage(events: readonly unknown[], startOffset = 0): TokenUsage {
   let inputTokens = 0
   let outputTokens = 0
@@ -121,6 +175,200 @@ function blocksToText(blocks: readonly ContentBlock[] | undefined): string {
     .filter(Boolean)
     .join('\n')
     .trim()
+}
+
+function isUpstreamFilterBlocked(text: string): boolean {
+  const t = text.trim()
+  return /^This request was blocked by Gemini's filters/i.test(t) || /blocked by Gemini's filters\./i.test(t)
+}
+
+function normalizeFsPath(p: string): string {
+  const resolved = path.resolve(p)
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved
+}
+
+function inferWorkspaceFromChat(
+  messages: BotChatMessage[],
+  workspaces: WorkspaceOption[],
+  currentCwd: string,
+): string | undefined {
+  if (messages.length === 0) return undefined
+  const normCurrent = normalizeFsPath(currentCwd)
+  const recentText = messages.map((m) => m.text).join('\n')
+  const normRecent = process.platform === 'win32' ? recentText.toLowerCase() : recentText
+
+  // If currentCwd is explicitly referenced in recent chat, keep it
+  if (normRecent.includes(normCurrent)) return undefined
+
+  // Search newest messages first for registered workspaces or existing directory paths
+  const ordered = [...messages].reverse()
+  for (const msg of ordered) {
+    const text = msg.text || ''
+    const normText = process.platform === 'win32' ? text.toLowerCase() : text
+    for (const ws of workspaces) {
+      if (!ws.path) continue
+      const normWs = normalizeFsPath(ws.path)
+      if (normWs !== normCurrent && normText.includes(normWs) && fs.existsSync(ws.path)) {
+        return ws.path
+      }
+    }
+    const pathMatches = text.match(/[A-Za-z]:\\[^\s`"'*?|<>()\[\]{}]+/g) ?? []
+    for (const rawCandidate of pathMatches) {
+      const cleaned = rawCandidate.replace(/[.,;:!?。，；：！？]+$/, '')
+      let probe = cleaned
+      for (let i = 0; i < 4; i++) {
+        try {
+          if (fs.existsSync(probe) && fs.statSync(probe).isDirectory()) {
+            const hasProjectMarker =
+              fs.existsSync(path.join(probe, '.git')) ||
+              fs.existsSync(path.join(probe, 'package.json')) ||
+              fs.existsSync(path.join(probe, 'backend')) ||
+              fs.existsSync(path.join(probe, 'frontend'))
+            if (hasProjectMarker && normalizeFsPath(probe) !== normCurrent) {
+              return probe
+            }
+          }
+        } catch {
+          // Ignore invalid paths
+        }
+        const parent = path.dirname(probe)
+        if (parent === probe) break
+        probe = parent
+      }
+    }
+  }
+  return undefined
+}
+
+function formatChatContextForPrompt(messages: BotChatMessage[], maxChars = 3200): string {
+  if (messages.length === 0) return ''
+  const lines = messages.map((m) => {
+    const role = m.sender === 'user' ? '用户' : 'Bot'
+    const body = (m.text || '').trim().slice(0, 900)
+    return `[${role}] ${body}`
+  })
+  const joined = lines.join('\n\n')
+  return joined.length > maxChars ? joined.slice(-maxChars) : joined
+}
+
+interface DispatchDirective {
+  goal?: string
+  cwd?: string
+  isolateWorktree?: boolean
+  autoVerify?: boolean
+  requireApproval?: boolean
+  tasks?: CreateTaskBlueprint[]
+}
+
+function normalizeBlueprintArray(arr: unknown[]): CreateTaskBlueprint[] | undefined {
+  const normalized: CreateTaskBlueprint[] = []
+  for (const item of arr.slice(0, 12)) {
+    if (!item || typeof item !== 'object') continue
+    const rec = item as Record<string, unknown>
+    const title = typeof rec.title === 'string' && rec.title.trim() ? rec.title.trim() : '执行子任务'
+    const description =
+      typeof rec.description === 'string' && rec.description.trim()
+        ? rec.description.trim()
+        : title
+    const capsRaw = Array.isArray(rec.requiredCapabilities)
+      ? rec.requiredCapabilities
+      : Array.isArray(rec.capabilities)
+        ? rec.capabilities
+        : []
+    const requiredCapabilities = capsRaw
+      .filter((c): c is string => typeof c === 'string')
+      .map((c) => c.trim().toLowerCase())
+      .filter(Boolean)
+    const depsRaw = Array.isArray(rec.dependsOn) ? rec.dependsOn : Array.isArray(rec.dependsOnIndices) ? rec.dependsOnIndices : []
+    const dependsOnIndices = depsRaw.filter((x): x is number => Number.isInteger(x))
+    const verifyCommand =
+      typeof rec.verifyCommand === 'string' && rec.verifyCommand.trim()
+        ? rec.verifyCommand.trim()
+        : undefined
+    const requiresReview = Boolean(rec.requiresReview)
+    const requiresApproval = typeof rec.requiresApproval === 'boolean' ? rec.requiresApproval : undefined
+    normalized.push({
+      title,
+      description,
+      requiredCapabilities,
+      dependsOnIndices,
+      verifyCommand,
+      requiresReview,
+      requiresApproval,
+    })
+  }
+  return normalized.length > 0 ? normalized : undefined
+}
+
+function extractDispatchDirective(rawText: string): { directive: DispatchDirective; cleanedText: string } | undefined {
+  const marker = '[[DISPATCH_RUN:'
+  const idx = rawText.indexOf(marker)
+  if (idx < 0) return undefined
+  const jsonStart = rawText.indexOf('{', idx + marker.length)
+  if (jsonStart < 0) return undefined
+
+  let depth = 0
+  let inStr = false
+  let escaped = false
+  let jsonEnd = -1
+  for (let i = jsonStart; i < rawText.length; i++) {
+    const ch = rawText[i]
+    if (escaped) {
+      escaped = false
+      continue
+    }
+    if (ch === '\\' && inStr) {
+      escaped = true
+      continue
+    }
+    if (ch === '"') {
+      inStr = !inStr
+      continue
+    }
+    if (inStr) continue
+    if (ch === '{') depth += 1
+    else if (ch === '}') {
+      depth -= 1
+      if (depth === 0) {
+        jsonEnd = i
+        break
+      }
+    }
+  }
+  if (jsonEnd < 0) return undefined
+  const jsonStr = rawText.slice(jsonStart, jsonEnd + 1)
+  let closeEnd = rawText.indexOf(']]', jsonEnd + 1)
+  if (closeEnd < 0) closeEnd = jsonEnd + 1
+  else closeEnd += 2
+
+  try {
+    const parsed = JSON.parse(jsonStr) as Record<string, unknown>
+    if (!parsed || typeof parsed !== 'object') return undefined
+    const tasks = Array.isArray(parsed.tasks) ? normalizeBlueprintArray(parsed.tasks) : undefined
+    const directive: DispatchDirective = {
+      goal: typeof parsed.goal === 'string' && parsed.goal.trim() ? parsed.goal.trim() : undefined,
+      cwd: typeof parsed.cwd === 'string' && parsed.cwd.trim() ? parsed.cwd.trim() : undefined,
+      isolateWorktree: typeof parsed.isolateWorktree === 'boolean' ? parsed.isolateWorktree : undefined,
+      autoVerify: typeof parsed.autoVerify === 'boolean' ? parsed.autoVerify : undefined,
+      requireApproval: typeof parsed.requireApproval === 'boolean' ? parsed.requireApproval : undefined,
+      tasks,
+    }
+    const before = rawText.slice(0, idx).replace(/\s+$/, '')
+    const after = rawText.slice(closeEnd).replace(/^\s+/, '')
+    const cleanedText = [before, after].filter(Boolean).join('\n\n').trim()
+    return { directive, cleanedText }
+  } catch {
+    return undefined
+  }
+}
+
+function looksLikeExecutionIntent(text: string): boolean {
+  const t = text.trim()
+  if (!t) return false
+  if (/[？?]$/.test(t) || /^(为什么|怎么回事|解释|介绍|分析|研究|审核|审计|查看|检查|看看|他们都在)/.test(t)) {
+    return false
+  }
+  return /(执行|实施|动手|开始做|开始修|开始改|帮我改|帮我修|修复|重构|优化|实现|开发|生成|落地|推进|派兵|派单|派给|阶段[一二三四五六七八九十1-9])/.test(t)
 }
 
 function sanitizeSubagentName(botId: string, attempt: number, seq: number): string {
@@ -269,6 +517,8 @@ export class BotOrchestrator {
   private readonly activeRuns = new Map<string, ActiveRunControllers>()
   private readonly activeChats = new Map<string, ActiveChatController>()
   private readonly liveChats = new Map<string, LiveChatStream>()
+  private readonly lastChatCwdByBot = new Map<string, string>()
+  private readonly masterProtocolInjectedSessions = new Set<string>()
   private taskSeq = 0
   private watchdogTimer: ReturnType<typeof setInterval> | undefined
 
@@ -483,19 +733,50 @@ export class BotOrchestrator {
     if (!goal) throw new Error('目标内容不能为空')
 
     const engine = await this.getEngineStatus()
-    const cwd = input.cwd?.trim() || engine.defaultCwd
+    const requestedCwd = input.cwd?.trim() || engine.defaultCwd
+    const sourceChatBotId = input.sourceChatBotId?.trim() || undefined
+    let cwd = requestedCwd
+    let alignedFromCwd: string | undefined
+
+    if (sourceChatBotId && normalizeFsPath(requestedCwd) === normalizeFsPath(engine.defaultCwd)) {
+      const recentChat = this.store.getChatMessages(sourceChatBotId, 8)
+      const inferred = inferWorkspaceFromChat(recentChat, engine.workspaces, requestedCwd)
+      if (inferred) {
+        alignedFromCwd = requestedCwd
+        cwd = inferred
+      }
+    }
+
     const run = this.store.createRun(goal, cwd, {
       isolateWorktree: input.isolateWorktree,
       autoVerify: input.autoVerify,
       requireApproval: input.requireApproval,
       taskTimeoutMs: input.taskTimeoutMs,
       tokenBudget: input.tokenBudget,
+      sourceChatBotId,
     })
 
+    if (alignedFromCwd && sourceChatBotId) {
+      const botName = this.store.getBot(sourceChatBotId)?.name ?? sourceChatBotId
+      this.store.recordEvent({
+        runId: run.id,
+        actorBotId: DISPATCHER_BOT_ID,
+        actorBotName: this.store.getBot(DISPATCHER_BOT_ID)?.name ?? '分配 Bot',
+        actorRole: 'dispatcher',
+        type: 'SYSTEM_RECOVERY',
+        message: `已根据「${botName}」近期对话上下文自动对齐工作目录：${cwd}（原默认目录：${alignedFromCwd}）`,
+      })
+    }
+
+    const prePlannedTasks =
+      Array.isArray(input.prePlannedTasks) && input.prePlannedTasks.length > 0
+        ? normalizeBlueprintArray(input.prePlannedTasks)
+        : undefined
     const ctrl: ActiveRunControllers = {
       masterAbort: new AbortController(),
       taskAborts: new Map(),
       preferredBotId: input.preferredBotId?.trim() || undefined,
+      ...(prePlannedTasks ? { prePlannedTasks } : {}),
     }
     this.activeRuns.set(run.id, ctrl)
 
@@ -551,6 +832,21 @@ export class BotOrchestrator {
     if (!run || ctrl.masterAbort.signal.aborted) return
 
     const masterBot = this.store.getBot(MASTER_BOT_ID)
+    if (ctrl.prePlannedTasks && ctrl.prePlannedTasks.length > 0) {
+      const tasks = this.store.createTasks(run.id, ctrl.prePlannedTasks, run.taskTimeoutMs, Boolean(run.requireApproval))
+      this.store.updateRun(run.id, { status: 'running' })
+      const blockedCount = tasks.filter((t) => t.status === 'BLOCKED').length
+      this.store.recordEvent({
+        runId: run.id,
+        actorBotId: MASTER_BOT_ID,
+        actorBotName: masterBot?.name ?? '总 Bot',
+        actorRole: 'master',
+        type: 'PLAN_READY',
+        message: `总 Bot 完成 DAG 拆解（直通派单）：共 ${tasks.length} 个任务（其中 ${blockedCount} 个依赖前置解锁），已移交分配 Bot 调度`,
+      })
+      await this.scheduleReadyTasks(run.id)
+      return
+    }
     const workerRoster = this.store
       .listBots()
       .filter((b) => b.role === 'worker' && b.enabled)
@@ -570,6 +866,10 @@ export class BotOrchestrator {
       .filter(Boolean)
       .join('\n\n')
 
+    const sourceChatHistory = run.sourceChatBotId ? this.store.getChatMessages(run.sourceChatBotId, 6) : []
+    const sourceChatBlock = formatChatContextForPrompt(sourceChatHistory, 3200)
+    const sourceBotName = run.sourceChatBotId ? (this.store.getBot(run.sourceChatBotId)?.name ?? run.sourceChatBotId) : ''
+
     const masterAgent = await this.resolveLiveMasterAgent(run)
     const { sessions } = this.getDshServices()
     const startOffset =
@@ -581,6 +881,13 @@ export class BotOrchestrator {
       '当前你统管且可由「分配 Bot」调度的任务 Bot 名册如下：',
       workerRoster || '- （暂无启用中的任务 Bot）',
       memoryContext ? `\n当前项目长期记忆账本：\n${memoryContext}` : '',
+      sourceChatBlock
+        ? [
+            `\n[来源对话上下文（用户从「${sourceBotName}」对话窗口直接点击「派发给团队执行」）]`,
+            sourceChatBlock,
+            '注意：用户本次指令紧接上述对话。如果总目标使用了指代性表述（如「执行阶段二」「继续」「按上面方案做」），必须严格承接上述对话里确定的目标项目、模块与阶段方案，禁止忽略对话上下文去猜测工作目录中无关的历史文件。',
+          ].join('\n')
+        : '',
       '',
       `用户下达的总目标：${run.goal}`,
       `工作目录：${run.cwd}`,
@@ -596,9 +903,24 @@ export class BotOrchestrator {
       '- "requiresApproval": 可选布尔值，完成后是否需要人工审批确认再解锁下游',
     ].join('\n')
 
+    this.store.updateRun(run.id, { liveActivity: '总 Bot 正在读取上下文并拆解 DAG 任务...' })
     masterAgent.followup(makeUserMessage(planningPrompt))
     await sessions?.flush?.(masterAgent.session).catch(() => false)
-    await masterAgent.whenIdle()
+    const planPoll = setInterval(() => {
+      try {
+        if (typeof masterAgent.session?.snapshotEvents === 'function') {
+          const prog = extractLiveProgress(masterAgent.session.snapshotEvents(), startOffset)
+          this.store.updateRun(run.id, { liveActivity: `规划中 · ${prog.activity}` })
+        }
+      } catch {}
+    }, 450)
+    if (typeof planPoll.unref === 'function') planPoll.unref()
+    try {
+      await masterAgent.whenIdle()
+    } finally {
+      clearInterval(planPoll)
+    }
+    this.store.updateRun(run.id, { liveActivity: undefined })
 
     if (ctrl.masterAbort.signal.aborted) return
 
@@ -609,6 +931,9 @@ export class BotOrchestrator {
     if (planUsage.totalTokens > 0) this.store.addRunTokens(run.id, planUsage)
 
     const planText = blocksToText(extractFinalAssistantBlocks(events))
+    if (isUpstreamFilterBlocked(planText)) {
+      throw new Error('总 Bot 任务拆解请求被上游模型安全过滤拦截（blocked by filters），未生成子任务；请更换模型或补全具体描述后重试。')
+    }
     const planned = parsePlannedTasks(planText, run.goal)
 
     const tasks = this.store.createTasks(run.id, planned, run.taskTimeoutMs, Boolean(run.requireApproval))
@@ -812,11 +1137,15 @@ export class BotOrchestrator {
 
       this.taskSeq += 1
       const safeName = sanitizeSubagentName(workerBot.id, runningTask.attempt, this.taskSeq)
+      const workerChatSnippet = run.sourceChatBotId
+        ? formatChatContextForPrompt(this.store.getChatMessages(run.sourceChatBotId, 4), 1200)
+        : ''
       const workerPrompt = [
         `[角色身份] 你是「${workerBot.name}」，隶属于总 Bot（${MASTER_BOT_ID}）管理，当前由分配 Bot 派单给你执行子任务。`,
         workerBot.systemPrompt ? `[角色规范] ${workerBot.systemPrompt}` : '',
         `[工作目录] ${execCwd}${worktreeBranch ? `（隔离分支：${worktreeBranch}）` : ''}`,
         `[总目标] ${run.goal}`,
+        workerChatSnippet ? `[来源对话背景摘要]\n${workerChatSnippet}` : '',
         `[当前子任务] ${runningTask.title}`,
         `[执行要求]\n${runningTask.description}`,
         upstreamContext ? `[上游依赖交付产物]\n${upstreamContext}` : '',
@@ -856,18 +1185,22 @@ export class BotOrchestrator {
         })
       }
 
-      // Stream live progress from child session events when available
+      // Stream live progress (tool calls + steps + partial text) from child session events
       progressTimer = setInterval(() => {
         try {
           const sess = sessions?.get?.(childSessionId)
           if (sess && typeof sess.snapshotEvents === 'function') {
-            const liveText = blocksToText(extractFinalAssistantBlocks(sess.snapshotEvents()))
-            if (liveText) this.store.setTaskLiveOutput(taskId, liveText)
+            const prog = extractLiveProgress(sess.snapshotEvents(), 0)
+            this.store.setTaskLiveProgress(taskId, {
+              output: prog.text || undefined,
+              activity: prog.activity,
+              steps: prog.steps,
+            })
           }
         } catch {
           // Ignore stream polling failures
         }
-      }, 450)
+      }, 400)
       if (typeof progressTimer.unref === 'function') progressTimer.unref()
 
       const subResult = await activation.result
@@ -901,6 +1234,9 @@ export class BotOrchestrator {
       if (!afterChild || afterChild.status === 'CANCELLED' || taskAbort.signal.aborted) return
       if (afterChild.status !== 'RUNNING') return
 
+      if (isUpstreamFilterBlocked(summary)) {
+        throw new Error('上游模型拦截了本次子任务请求（blocked by filters）')
+      }
       if (subResult.stopReason && subResult.stopReason !== 'completed' && subResult.stopReason !== 'end_turn') {
         throw new Error(subResult.diagnostic || `子任务以状态 ${subResult.stopReason} 结束`)
       }
@@ -1267,9 +1603,23 @@ export class BotOrchestrator {
         '请输出简明清晰的最终交付总结（列出已完成成果、未完成风险项及下一步建议）。',
       ].join('\n')
 
+      this.store.updateRun(runId, { liveActivity: '总 Bot 正在验收各任务产物并生成最终汇报...' })
       masterAgent.followup(makeUserMessage(summaryPrompt))
       await sessions?.flush?.(masterAgent.session).catch(() => false)
-      await masterAgent.whenIdle()
+      const aggPoll = setInterval(() => {
+        try {
+          if (typeof masterAgent.session?.snapshotEvents === 'function') {
+            const prog = extractLiveProgress(masterAgent.session.snapshotEvents(), startOffset)
+            this.store.updateRun(runId, { liveActivity: `汇总中 · ${prog.activity}` })
+          }
+        } catch {}
+      }, 450)
+      if (typeof aggPoll.unref === 'function') aggPoll.unref()
+      try {
+        await masterAgent.whenIdle()
+      } finally {
+        clearInterval(aggPoll)
+      }
 
       const events = typeof masterAgent.session?.snapshotEvents === 'function'
         ? masterAgent.session.snapshotEvents()
@@ -1282,6 +1632,7 @@ export class BotOrchestrator {
       const finalStatus = failedTasks.length === tasks.length ? 'failed' : 'completed'
       this.store.updateRun(runId, {
         status: finalStatus,
+        liveActivity: undefined,
         finalReport,
         finishedAt: Date.now(),
       })
@@ -1307,6 +1658,30 @@ export class BotOrchestrator {
             ? `总 Bot 完成汇总验收并更新项目长期记忆（成功 ${tasks.length - failedTasks.length}/${tasks.length}）`
             : `本次运行全部子任务失败（${failedTasks.length}/${tasks.length}）`,
       })
+
+      if (run.sourceChatBotId) {
+        const icon = finalStatus === 'completed' ? '✅' : '❌'
+        this.store.appendChatMessage(run.sourceChatBotId, {
+          sender: 'bot',
+          dispatchedRunId: run.id,
+          text: [
+            `${icon} **团队任务已完成验收**（Run: \`${run.id}\`，成功 ${tasks.length - failedTasks.length}/${tasks.length}）`,
+            '',
+            finalReport,
+          ].join('\n'),
+        })
+      }
+      if (run.sourceChatBotId) {
+        const header =
+          finalStatus === 'completed'
+            ? `📋 **团队任务已完成验收**（Run: \`${run.id}\` · 成功 ${tasks.length - failedTasks.length}/${tasks.length}）`
+            : `⚠️ **团队任务执行未全部成功**（Run: \`${run.id}\` · 失败 ${failedTasks.length}/${tasks.length}）`
+        this.store.appendChatMessage(run.sourceChatBotId, {
+          sender: 'bot',
+          dispatchedRunId: run.id,
+          text: `${header}\n\n${finalReport.slice(0, 2800)}`,
+        })
+      }
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       this.store.updateRun(runId, {
@@ -1414,11 +1789,31 @@ export class BotOrchestrator {
     return dispatched
   }
 
+  private buildMasterDispatchProtocol(cwd: string): string {
+    const workerRoster = this.store
+      .listBots()
+      .filter((b) => b.role === 'worker' && b.enabled)
+      .map((b) => `- ${b.name} (id=${b.id}, 能力=[${b.capabilities.join(', ')}], 并发=${b.maxConcurrency}): ${b.description}`)
+      .join('\n')
+    return [
+      '[总 Bot · Commander 指挥官铁律（必须严格遵守）]',
+      '1. 职责隔离（禁止越权写代码）：你是团队总指挥与规划者，不是一线开发。只允许使用只读方式查看仓库、分析架构、回答问题。严禁在对话中亲自调用编辑/写入/命令行工具去修改业务代码或替任务 Bot 执行开发！',
+      '2. 何时直接回复：当用户在提问、调研、代码审计或探讨方案时，只做只读分析并给出结论，不要输出派单指令块。',
+      '3. 何时必须派兵（真派单协议）：只要用户下达了任何实施/执行/修改/修复/重构/优化/开发指令（例如「执行阶段二」「开始修复」「帮我改掉」「把这些落地」），你绝对不能自己动手改文件，必须立刻拆解为子任务并在回复末尾输出以下格式的派单指令块（宿主会拦截该指令块并真正启动分配 Bot 调度团队执行）：',
+      '[[DISPATCH_RUN:{"goal":"总目标","cwd":"目标仓库绝对路径","isolateWorktree":false,"autoVerify":true,"tasks":[{"title":"子任务标题","description":"具体改动文件、技术细节与验收标准","requiredCapabilities":["code","python","implementation"],"dependsOn":[],"requiresReview":true}]}]]',
+      '4. 派单参数要求：',
+      `   - cwd 填当前讨论的目标项目根目录（当前默认工作区：${cwd}；若此前对话在分析其他目录如 D:\\Development\\erp_zp，务必填该实际项目路径）。`,
+      '   - 若目标仓库存在他人未提交协同改动，isolateWorktree 设为 false；否则可设为 true。',
+      '   - requiredCapabilities 请从当前可用任务 Bot 能力标签中挑选：',
+      workerRoster || '   - （暂无可用任务 Bot）',
+    ].join('\n')
+  }
+
   async chatWithBot(
     botId: string,
     messageText: string,
     cwdInput?: string,
-  ): Promise<{ reply: BotChatMessage }> {
+  ): Promise<{ reply: BotChatMessage; dispatchedRun?: RunRecord }> {
     const text = messageText.trim()
     if (!text) throw new Error('消息内容不能为空')
     const bot = this.store.getBot(botId)
@@ -1443,7 +1838,7 @@ export class BotOrchestrator {
       startedAt: Date.now(),
     }
     this.activeChats.set(bot.id, chatCtrl)
-    this.liveChats.set(bot.id, { botId: bot.id, text: '', startedAt: chatCtrl.startedAt })
+    this.liveChats.set(bot.id, { botId: bot.id, text: '', activity: '正在连接模型思考...', steps: [], startedAt: chatCtrl.startedAt })
 
     try {
       const { sessionController, sessions } = this.getDshServices()
@@ -1471,8 +1866,25 @@ export class BotOrchestrator {
         }
       }
 
+      const prevChatCwd = this.lastChatCwdByBot.get(bot.id)
+      this.lastChatCwdByBot.set(bot.id, cwd)
+      const turnText =
+        !isFirstTurn && cwdInput?.trim() && prevChatCwd && normalizeFsPath(prevChatCwd) !== normalizeFsPath(cwd)
+          ? `[工作目录切换提示] 用户当前在工作台选择的工作目录已切换为：${cwd}\n\n${text}`
+          : text
       chatCtrl.agent = resolved.agent
-      return await this.runBotChatTurn(bot, resolved.agent, sessions, text, isFirstTurn, chatCtrl, modelLabel)
+      return await this.runBotChatTurn(
+        bot,
+        resolved.agent,
+        sessions,
+        text,
+        turnText,
+        sessionId,
+        cwd,
+        isFirstTurn,
+        chatCtrl,
+        modelLabel,
+      )
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       const errReply = this.store.appendChatMessage(bot.id, {
@@ -1505,11 +1917,14 @@ export class BotOrchestrator {
     bot: BotProfile,
     agent: any,
     sessions: { flush?: (session: unknown) => Promise<boolean> } | undefined,
+    rawUserText: string,
     userText: string,
+    sessionId: string,
+    currentCwd: string,
     isFirstTurn: boolean,
     chatCtrl: ActiveChatController,
     modelLabel?: string,
-  ): Promise<{ reply: BotChatMessage }> {
+  ): Promise<{ reply: BotChatMessage; dispatchedRun?: RunRecord }> {
     if (bot.provider && bot.model && typeof agent.model?.select === 'function') {
       const selected = {
         provider: bot.provider,
@@ -1527,6 +1942,10 @@ export class BotOrchestrator {
 
     let promptText = userText
     if (isFirstTurn) {
+      const dispatchHint =
+        bot.role === 'master'
+          ? '\n当用户明确要求你“去执行/派给团队做/拆解并开始干活”时，可在回复末尾附带一行 [[DISPATCH_RUN:{"goal":"...","cwd":"...","tasks":[{"title":"...","description":"...","requiredCapabilities":["code"]}]}]]，系统会自动启动真实团队调度。'
+          : ''
       const rosterSummary =
         bot.role === 'master'
           ? '\n当前你管辖的下属 Bot：' +
@@ -1534,33 +1953,55 @@ export class BotOrchestrator {
               .listBots()
               .filter((b) => b.id !== bot.id)
               .map((b) => `${b.name}(${b.role}, 能力: ${b.capabilities.join(',')})`)
-              .join('；')
+              .join('；') +
+            dispatchHint
           : `\n你的直属上级是：${this.store.getBot(MASTER_BOT_ID)?.name ?? '总 Bot'}。`
+
+      const masterProtocol = bot.role === 'master' ? this.buildMasterDispatchProtocol(currentCwd) : ''
+      if (bot.role === 'master') this.masterProtocolInjectedSessions.add(sessionId)
 
       promptText = [
         `[系统身份] 你是「${bot.name}」（角色：${bot.role}）。`,
         bot.description ? `[职责] ${bot.description}` : '',
         bot.systemPrompt ? `[规范] ${bot.systemPrompt}` : '',
         rosterSummary,
+        masterProtocol ? `\n${masterProtocol}` : '',
         '',
         `用户消息：${userText}`,
       ]
         .filter(Boolean)
         .join('\n')
+    } else if (bot.role === 'master') {
+      const prefixes: string[] = []
+      if (!this.masterProtocolInjectedSessions.has(sessionId)) {
+        this.masterProtocolInjectedSessions.add(sessionId)
+        prefixes.push(this.buildMasterDispatchProtocol(currentCwd))
+      }
+      if (looksLikeExecutionIntent(rawUserText)) {
+        prefixes.push(
+          '[Commander 调度硬约束] 用户正在下达执行/修改指令。严禁你在本对话里直接调用写文件或改代码工具自己完成开发！请只输出简短拆解说明，并在末尾严格附上 [[DISPATCH_RUN:{...}]] 指令块，由调度器真正派兵给任务 Bot 执行。',
+        )
+      }
+      if (prefixes.length > 0) {
+        promptText = `${prefixes.join('\n\n')}\n\n用户消息：${userText}`
+      }
     }
 
     agent.followup(makeUserMessage(promptText))
     await sessions?.flush?.(agent.session).catch(() => false)
 
-    // Poll partial stream chunks for smooth real-time UI feedback while awaiting idle or abort
+    // Poll partial stream chunks + tool calls + step activity for real-time UI feedback
     const streamPoll = setInterval(() => {
       try {
         if (typeof agent.session?.snapshotEvents === 'function') {
-          const slice = agent.session.snapshotEvents().slice(baseOffset)
-          const partial = blocksToText(extractFinalAssistantBlocks(slice))
-          if (partial) {
-            this.liveChats.set(bot.id, { botId: bot.id, text: partial, startedAt: chatCtrl.startedAt })
-          }
+          const prog = extractLiveProgress(agent.session.snapshotEvents(), baseOffset)
+          this.liveChats.set(bot.id, {
+            botId: bot.id,
+            text: prog.text,
+            activity: prog.activity,
+            steps: prog.steps,
+            startedAt: chatCtrl.startedAt,
+          })
         }
       } catch {
         // Ignore
@@ -1586,16 +2027,51 @@ export class BotOrchestrator {
 
     const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents().slice(baseOffset) : []
     const partial = blocksToText(extractFinalAssistantBlocks(events)) || this.liveChats.get(bot.id)?.text || ''
-    const replyText = aborted
+    let replyText = aborted
       ? (partial ? `${partial}\n\n（已停止生成）` : '（已停止生成）')
       : (partial || '（无文本回复）')
+
+    let dispatchedRun: RunRecord | undefined
+    if (!aborted && bot.role === 'master') {
+      const parsed = extractDispatchDirective(replyText)
+      if (parsed) {
+        const { directive, cleanedText } = parsed
+        const targetCwd =
+          directive.cwd && fs.existsSync(directive.cwd)
+            ? directive.cwd
+            : currentCwd
+        try {
+          dispatchedRun = await this.startRun({
+            goal: directive.goal || rawUserText,
+            cwd: targetCwd,
+            sourceChatBotId: bot.id,
+            isolateWorktree: directive.isolateWorktree ?? false,
+            autoVerify: directive.autoVerify ?? true,
+            requireApproval: directive.requireApproval ?? false,
+            prePlannedTasks: directive.tasks,
+          })
+          const taskListLines = (directive.tasks ?? [])
+            .map((t, i) => `${i + 1}. **${t.title}**（能力需求: \`${t.requiredCapabilities.join(', ') || 'general'}\`）`)
+            .join('\n')
+          const dispatchSummary = [
+            `✅ **总 Bot 已真正派兵给团队执行**（Run: \`${dispatchedRun.id}\` · 工作目录：\`${dispatchedRun.cwd}\`）`,
+            taskListLines ? `\n已移交「分配 Bot · Dispatcher」调度的子任务：\n${taskListLines}` : '已移交总 Bot 规划并由分配 Bot 调度执行。',
+          ].join('\n')
+          replyText = [cleanedText, dispatchSummary].filter(Boolean).join('\n\n---\n\n')
+        } catch (err) {
+          const errMsg = err instanceof Error ? err.message : String(err)
+          replyText = [cleanedText, `⚠️ 自动派单失败：${errMsg}`].filter(Boolean).join('\n\n')
+        }
+      }
+    }
 
     const reply = this.store.appendChatMessage(bot.id, {
       sender: 'bot',
       text: replyText,
       modelLabel,
+      ...(dispatchedRun ? { dispatchedRunId: dispatchedRun.id } : {}),
     })
-    return { reply }
+    return { reply, ...(dispatchedRun ? { dispatchedRun } : {}) }
   }
 
   cancelRun(runId: string): RunRecord {

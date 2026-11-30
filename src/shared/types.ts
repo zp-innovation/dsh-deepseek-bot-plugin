@@ -81,6 +81,8 @@ export interface TaskRecord {
   maxAttempts: number
   dispatchReason: string
   liveOutput?: string
+  liveActivity?: string
+  liveSteps?: string[]
   resultSummary?: string
   reworkFeedback?: string
   error?: string
@@ -98,6 +100,7 @@ export interface RunRecord {
   masterBotId: string
   dispatcherBotId: string
   masterSessionId?: string
+  sourceChatBotId?: string
   isolateWorktree?: boolean
   autoVerify?: boolean
   requireApproval?: boolean
@@ -105,6 +108,7 @@ export interface RunRecord {
   tokenBudget?: number
   tokenUsage?: TokenUsage
   status: RunStatus
+  liveActivity?: string
   finalReport?: string
   error?: string
   createdAt: number
@@ -161,12 +165,15 @@ export interface BotChatMessage {
   text: string
   timestamp: number
   modelLabel?: string
+  dispatchedRunId?: string
   error?: string
 }
 
 export interface LiveChatStream {
   botId: string
   text: string
+  activity?: string
+  steps?: string[]
   startedAt: number
 }
 
@@ -239,13 +246,25 @@ export interface UpsertBotInput {
   reasoningEffort?: string
 }
 
+export interface PrePlannedTaskInput {
+  title: string
+  description: string
+  requiredCapabilities: string[]
+  dependsOn?: number[]
+  verifyCommand?: string
+  requiresReview?: boolean
+  requiresApproval?: boolean
+}
+
 export interface StartRunInput {
   goal: string
   cwd?: string
   preferredBotId?: string
+  sourceChatBotId?: string
   isolateWorktree?: boolean
   autoVerify?: boolean
   requireApproval?: boolean
   taskTimeoutMs?: number
   tokenBudget?: number
+  prePlannedTasks?: PrePlannedTaskInput[]
 }
