@@ -8,6 +8,12 @@ export interface BotStats {
   failed: number
 }
 
+export interface TokenUsage {
+  inputTokens: number
+  outputTokens: number
+  totalTokens: number
+}
+
 export interface BotProfile {
   id: string
   name: string
@@ -35,6 +41,7 @@ export type TaskStatus =
   | 'DISPATCHED'
   | 'RUNNING'
   | 'VERIFYING'
+  | 'WAIT_APPROVAL'
   | 'SUCCEEDED'
   | 'FAILED'
   | 'CANCELLED'
@@ -56,11 +63,14 @@ export interface TaskRecord {
   dependsOn: string[]
   verifyCommand?: string
   requiresReview?: boolean
+  requiresApproval?: boolean
   reworkCount: number
   maxRework: number
   timeoutMs: number
   worktreePath?: string
   worktreeBranch?: string
+  worktreeMerged?: boolean
+  worktreeCleaned?: boolean
   assignedByBotId: string
   assignedToBotId: string | null
   failedBotIds?: string[]
@@ -70,9 +80,11 @@ export interface TaskRecord {
   attempt: number
   maxAttempts: number
   dispatchReason: string
+  liveOutput?: string
   resultSummary?: string
   reworkFeedback?: string
   error?: string
+  tokenUsage?: TokenUsage
   createdAt: number
   updatedAt: number
   startedAt?: number
@@ -88,7 +100,10 @@ export interface RunRecord {
   masterSessionId?: string
   isolateWorktree?: boolean
   autoVerify?: boolean
+  requireApproval?: boolean
   taskTimeoutMs?: number
+  tokenBudget?: number
+  tokenUsage?: TokenUsage
   status: RunStatus
   finalReport?: string
   error?: string
@@ -106,6 +121,9 @@ export type DispatchEventType =
   | 'TASK_UNLOCKED'
   | 'TASK_DISPATCHED'
   | 'TASK_STARTED'
+  | 'TASK_WAIT_APPROVAL'
+  | 'TASK_APPROVED'
+  | 'TASK_REJECTED'
   | 'TASK_VERIFY_FAILED'
   | 'TASK_REWORK'
   | 'TASK_TIMEOUT'
@@ -114,7 +132,10 @@ export type DispatchEventType =
   | 'TASK_REASSIGNED'
   | 'TASK_CANCELLED'
   | 'WORKTREE_CREATED'
+  | 'WORKTREE_MERGED'
+  | 'WORKTREE_CLEANED'
   | 'PROJECT_MEMORY_UPDATED'
+  | 'BUDGET_EXCEEDED'
   | 'RUN_COMPLETED'
   | 'RUN_FAILED'
   | 'SYSTEM_RECOVERY'
@@ -141,6 +162,12 @@ export interface BotChatMessage {
   timestamp: number
   modelLabel?: string
   error?: string
+}
+
+export interface LiveChatStream {
+  botId: string
+  text: string
+  startedAt: number
 }
 
 export interface ProjectMemoryRecord {
@@ -192,6 +219,7 @@ export interface ControlTowerSnapshot {
   tasks: TaskRecord[]
   events: DispatchEvent[]
   chats: Record<string, BotChatMessage[]>
+  liveChats: Record<string, LiveChatStream>
   projectMemories: Record<string, ProjectMemoryRecord>
   engine: EngineStatus
   serverTime: number
@@ -217,5 +245,7 @@ export interface StartRunInput {
   preferredBotId?: string
   isolateWorktree?: boolean
   autoVerify?: boolean
+  requireApproval?: boolean
   taskTimeoutMs?: number
+  tokenBudget?: number
 }

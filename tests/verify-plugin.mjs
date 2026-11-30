@@ -198,18 +198,24 @@ const mockHostCtx = {
         async resolveAgent(sid) {
           if (sid.startsWith('sess_master_')) return { agent: fakeMasterAgent }
           if (!chatAgents.has(sid)) {
+            let slowChat = false
             chatAgents.set(sid, {
               session: {
                 snapshotEvents() {
                   return [{
                     type: 'assistant/message',
-                    data: { stream: [], message: { content: [{ type: 'text', text: '收到消息：' + lastChatPrompt.slice(-24) }] } },
+                    data: { stream: [], message: { content: [{ type: 'text', text: slowChat ? '流式输出片段...' : '收到消息：' + lastChatPrompt.slice(-24) }] } },
                   }]
                 },
               },
               model: { select() {} },
-              followup(msg) { lastChatPrompt = msg.content[0].text },
-              async whenIdle() {},
+              followup(msg) {
+                lastChatPrompt = msg.content[0].text
+                slowChat = lastChatPrompt.includes('SLOW_STREAM')
+              },
+              async whenIdle() {
+                if (slowChat) await new Promise((r) => setTimeout(r, 4000))
+              },
             })
           }
           return { agent: chatAgents.get(sid) }
@@ -237,10 +243,11 @@ const mockHostCtx = {
             }
           }
 
-          // Simulate worker fixing verify-flag.txt on rework attempt!
+          // Simulate worker fixing verify-flag.txt & creating deliverable.txt inside isolated worktree!
           if (spec.label.includes('阶段1-接口设计')) {
             if (verifyPassOnce) {
               fs.writeFileSync(path.join(spec.cwd, 'verify-flag.txt'), 'pass\n')
+              fs.writeFileSync(path.join(spec.cwd, 'deliverable.txt'), 'ok-from-worktree\n')
             } else {
               verifyPassOnce = true
             }
@@ -385,7 +392,44 @@ try {
   assert.equal(snapTimeout.runs[0].status, 'completed', 'Watchdog must failover hung task to healthy bot and finish!')
   assert.ok(snapTimeout.events.some((e) => e.type === 'TASK_TIMEOUT'))
 
-  // E. Verify Bot Direct Chat
+  // D2. Verify Worktree Merge -> file lands on main repo -> Cleanup Worktree
+  const mergeRes = await callRoute('/api/deepseek-bot/tasks/merge-worktree', 'POST', { taskId: t1.id })
+  assert.equal(mergeRes.ok, true)
+  assert.equal(mergeRes.task.worktreeMerged, true)
+  assert.equal(fs.readFileSync(path.join(gitRepoDir, 'deliverable.txt'), 'utf8').trim(), 'ok-from-worktree')
+
+  const cleanRes = await callRoute('/api/deepseek-bot/tasks/cleanup-worktree', 'POST', { taskId: t1.id })
+  assert.equal(cleanRes.ok, true)
+  assert.equal(cleanRes.task.worktreeCleaned, true)
+  assert.equal(fs.existsSync(t1.worktreePath), false)
+
+  // D3. Verify HITL Approval Gate (WAIT_APPROVAL -> approve -> completed)
+  hungMode = false
+  await callRoute('/api/deepseek-bot/runs/start', 'POST', {
+    goal: '超时测试目标',
+    cwd: gitRepoDir,
+    isolateWorktree: false,
+    autoVerify: false,
+    requireApproval: true,
+  })
+  let approvalSnap = null
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 60))
+    approvalSnap = await callRoute('/api/deepseek-bot/snapshot')
+    const wt = approvalSnap.tasks.find((t) => t.runId === approvalSnap.runs[0].id && t.status === 'WAIT_APPROVAL')
+    if (wt) {
+      await callRoute('/api/deepseek-bot/tasks/approve', 'POST', { taskId: wt.id })
+      break
+    }
+  }
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 60))
+    approvalSnap = await callRoute('/api/deepseek-bot/snapshot')
+    if (approvalSnap.runs[0]?.status === 'completed') break
+  }
+  assert.equal(approvalSnap.runs[0].status, 'completed', 'Approving WAIT_APPROVAL task must complete Run!')
+
+  // E. Verify Bot Direct Chat & Chat Abort
   const chatRes = await callRoute('/api/deepseek-bot/chat/send', 'POST', {
     botId: added.bot.id,
     message: '测试直聊对话',
@@ -393,6 +437,18 @@ try {
   })
   assert.equal(chatRes.reply.sender, 'bot')
   assert.ok(lastChatPrompt.includes('你是专业爬虫 Bot'))
+  // Verify chat/abort cancels slow stream and retains partial text
+  const slowPromise = callRoute('/api/deepseek-bot/chat/send', 'POST', {
+    botId: added.bot.id,
+    message: 'SLOW_STREAM 请长篇输出',
+    cwd: gitRepoDir,
+  })
+  await new Promise((r) => setTimeout(r, 150))
+  const abortRes = await callRoute('/api/deepseek-bot/chat/abort', 'POST', { botId: added.bot.id })
+  assert.equal(abortRes.aborted, true)
+  const slowDone = await slowPromise
+  assert.ok(slowDone.reply.text.includes('已停止生成'))
+
   await callRoute('/api/deepseek-bot/chat/clear', 'POST', { botId: added.bot.id })
 
   console.log('ALL PHASE 2 VERIFICATION CHECKS PASSED!')

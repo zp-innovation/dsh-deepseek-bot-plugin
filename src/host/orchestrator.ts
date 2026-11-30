@@ -6,16 +6,29 @@ import type {
   BotChatMessage,
   BotProfile,
   EngineStatus,
+  LiveChatStream,
   ModelProviderGroup,
-  ProjectMemoryRecord,
   RunRecord,
   StartRunInput,
   TaskRecord,
+  TokenUsage,
   WorkspaceOption,
 } from '../shared/types.ts'
-import { DISPATCHER_BOT_ID, MASTER_BOT_ID, REVIEWER_BOT_ID, type BotControlStore, type CreateTaskBlueprint } from './store.ts'
+import {
+  DISPATCHER_BOT_ID,
+  MASTER_BOT_ID,
+  REVIEWER_BOT_ID,
+  type BotControlStore,
+  type CreateTaskBlueprint,
+} from './store.ts'
 import { TaskDispatcher } from './dispatcher.ts'
-import { createTaskWorktree, detectGitRoot, summarizeWorktreeChanges } from './worktree.ts'
+import {
+  cleanupTaskWorktree,
+  createTaskWorktree,
+  detectGitRoot,
+  mergeTaskWorktree,
+  summarizeWorktreeChanges,
+} from './worktree.ts'
 
 type ContentBlock = { type: string; text?: string }
 
@@ -23,6 +36,12 @@ interface ActiveRunControllers {
   masterAbort: AbortController
   taskAborts: Map<string, AbortController>
   preferredBotId?: string
+}
+
+interface ActiveChatController {
+  abort: AbortController
+  agent?: any
+  startedAt: number
 }
 
 function deepFreezeValue<T>(v: T): T {
@@ -77,6 +96,24 @@ function extractFinalAssistantBlocks(events: readonly unknown[]): readonly Conte
   return joined.length > 0 ? [{ type: 'text', text: joined }] : undefined
 }
 
+function extractTokenUsage(events: readonly unknown[], startOffset = 0): TokenUsage {
+  let inputTokens = 0
+  let outputTokens = 0
+  for (const ev of events.slice(startOffset)) {
+    if (!ev || typeof ev !== 'object') continue
+    const data = (ev as { data?: Record<string, unknown> }).data
+    const usage = (data?.usage ?? (data?.message as Record<string, unknown> | undefined)?.usage) as
+      | Record<string, unknown>
+      | undefined
+    if (!usage || typeof usage !== 'object') continue
+    const inp = Number(usage.inputTokens ?? usage.input_tokens ?? usage.prompt_tokens ?? 0)
+    const out = Number(usage.outputTokens ?? usage.output_tokens ?? usage.completion_tokens ?? 0)
+    if (Number.isFinite(inp) && inp > 0) inputTokens += inp
+    if (Number.isFinite(out) && out > 0) outputTokens += out
+  }
+  return { inputTokens, outputTokens, totalTokens: inputTokens + outputTokens }
+}
+
 function blocksToText(blocks: readonly ContentBlock[] | undefined): string {
   if (!blocks || blocks.length === 0) return ''
   return blocks
@@ -129,10 +166,12 @@ function parsePlannedTasks(rawText: string, fallbackGoal: string): CreateTaskBlu
           .filter(Boolean)
         const depsRaw = Array.isArray(rec.dependsOn) ? rec.dependsOn : Array.isArray(rec.dependsOnIndices) ? rec.dependsOnIndices : []
         const dependsOnIndices = depsRaw.filter((x): x is number => Number.isInteger(x))
-        const verifyCommand = typeof rec.verifyCommand === 'string' && rec.verifyCommand.trim()
-          ? rec.verifyCommand.trim()
-          : undefined
+        const verifyCommand =
+          typeof rec.verifyCommand === 'string' && rec.verifyCommand.trim()
+            ? rec.verifyCommand.trim()
+            : undefined
         const requiresReview = Boolean(rec.requiresReview)
+        const requiresApproval = typeof rec.requiresApproval === 'boolean' ? rec.requiresApproval : undefined
         normalized.push({
           title,
           description,
@@ -140,6 +179,7 @@ function parsePlannedTasks(rawText: string, fallbackGoal: string): CreateTaskBlu
           dependsOnIndices,
           verifyCommand,
           requiresReview,
+          requiresApproval,
         })
       }
       return normalized.length > 0 ? normalized : undefined
@@ -227,6 +267,8 @@ function runVerifyShellCommand(
 export class BotOrchestrator {
   private readonly dispatcher: TaskDispatcher
   private readonly activeRuns = new Map<string, ActiveRunControllers>()
+  private readonly activeChats = new Map<string, ActiveChatController>()
+  private readonly liveChats = new Map<string, LiveChatStream>()
   private taskSeq = 0
   private watchdogTimer: ReturnType<typeof setInterval> | undefined
 
@@ -237,7 +279,11 @@ export class BotOrchestrator {
     this.dispatcher = new TaskDispatcher(store)
   }
 
-  startWatchdog(intervalMs = 5000): () => void {
+  getLiveChats(): Record<string, LiveChatStream> {
+    return Object.fromEntries(this.liveChats.entries())
+  }
+
+  startWatchdog(intervalMs = 1000): () => void {
     if (this.watchdogTimer) clearInterval(this.watchdogTimer)
     this.watchdogTimer = setInterval(() => {
       void this.sweepTimedOutTasks()
@@ -265,7 +311,6 @@ export class BotOrchestrator {
       const failedBotId = task.assignedToBotId
       const failedBotName = failedBotId ? (this.store.getBot(failedBotId)?.name ?? failedBotId) : '未知 Bot'
 
-      // Abort the hung activation first
       abort?.abort()
       ctrl?.taskAborts.delete(task.id)
 
@@ -293,6 +338,7 @@ export class BotOrchestrator {
         this.store.updateTaskCas(latest.id, latest.revision, {
           status: 'QUEUED',
           assignedToBotId: null,
+          liveOutput: undefined,
           failedBotIds: nextFailedIds,
           reworkFeedback: `前次执行在「${failedBotName}」超时，请更高效地直接完成任务。`,
           dispatchReason: `超时自动故障转移：避开「${failedBotName}」重新派单`,
@@ -301,6 +347,7 @@ export class BotOrchestrator {
       } else {
         this.store.updateTaskCas(latest.id, latest.revision, {
           status: 'FAILED',
+          liveOutput: undefined,
           failedBotIds: nextFailedIds,
           error: `任务执行超时（已重试 ${latest.attempt} 次）`,
           finishedAt: Date.now(),
@@ -325,7 +372,7 @@ export class BotOrchestrator {
           }
         }
       } catch {
-        // Ignore workspace read failures
+        // Ignore
       }
     }
 
@@ -387,7 +434,7 @@ export class BotOrchestrator {
               models: entries,
             })
           } catch {
-            // Skip unavailable provider
+            // Skip
           }
         }
       } catch {
@@ -420,7 +467,7 @@ export class BotOrchestrator {
         dispose: () => Promise<void>
       }>
     }
-    sessions?: { flush?: (session: unknown) => Promise<boolean> }
+    sessions?: { flush?: (session: unknown) => Promise<boolean>; get?: (id: string) => any }
   } {
     const sessionController = this.ctx.get('sessionController' as never) as any
     const subagents = this.ctx.get('subagents' as never) as any
@@ -440,7 +487,9 @@ export class BotOrchestrator {
     const run = this.store.createRun(goal, cwd, {
       isolateWorktree: input.isolateWorktree,
       autoVerify: input.autoVerify,
+      requireApproval: input.requireApproval,
       taskTimeoutMs: input.taskTimeoutMs,
+      tokenBudget: input.tokenBudget,
     })
 
     const ctrl: ActiveRunControllers = {
@@ -523,6 +572,8 @@ export class BotOrchestrator {
 
     const masterAgent = await this.resolveLiveMasterAgent(run)
     const { sessions } = this.getDshServices()
+    const startOffset =
+      typeof masterAgent.session?.snapshotEvents === 'function' ? masterAgent.session.snapshotEvents().length : 0
 
     const planningPrompt = [
       masterBot?.systemPrompt ?? '你是总 Bot。',
@@ -539,9 +590,10 @@ export class BotOrchestrator {
       '- "title": 简短中文任务标题',
       '- "description": 详细执行指令与验收标准',
       '- "requiredCapabilities": 字符串数组（从上述 Bot 能力标签中挑选）',
-      '- "dependsOn": 可选，整数数组（0-based 前置任务下标，如 [0] 表示依赖第 1 个任务完成后才解锁执行）',
-      '- "verifyCommand": 可选，任务完成后用于自动验收的命令（如 "npm test" 或 "node --check ..."，无则省略）',
+      '- "dependsOn": 可选，整数数组（0-based 前置任务下标）',
+      '- "verifyCommand": 可选，任务完成后用于自动验收的命令（无则省略）',
       '- "requiresReview": 可选布尔值，是否需要测试审查 Bot 介入复核',
+      '- "requiresApproval": 可选布尔值，完成后是否需要人工审批确认再解锁下游',
     ].join('\n')
 
     masterAgent.followup(makeUserMessage(planningPrompt))
@@ -553,10 +605,13 @@ export class BotOrchestrator {
     const events = typeof masterAgent.session?.snapshotEvents === 'function'
       ? masterAgent.session.snapshotEvents()
       : []
+    const planUsage = extractTokenUsage(events, startOffset)
+    if (planUsage.totalTokens > 0) this.store.addRunTokens(run.id, planUsage)
+
     const planText = blocksToText(extractFinalAssistantBlocks(events))
     const planned = parsePlannedTasks(planText, run.goal)
 
-    const tasks = this.store.createTasks(run.id, planned, run.taskTimeoutMs)
+    const tasks = this.store.createTasks(run.id, planned, run.taskTimeoutMs, Boolean(run.requireApproval))
     this.store.updateRun(run.id, { status: 'running' })
     const blockedCount = tasks.filter((t) => t.status === 'BLOCKED').length
     this.store.recordEvent({
@@ -578,10 +633,35 @@ export class BotOrchestrator {
     const ctrl = this.activeRuns.get(runId)
     if (!ctrl || ctrl.masterAbort.signal.aborted) return
 
+    // Token budget guard
+    if (run.tokenBudget && (run.tokenUsage?.totalTokens ?? 0) >= run.tokenBudget) {
+      const queuedOrBlocked = this.store
+        .listTasksForRun(runId)
+        .filter((t) => t.status === 'BLOCKED' || t.status === 'QUEUED')
+      for (const t of queuedOrBlocked) {
+        this.store.updateTaskCas(t.id, t.revision, {
+          status: 'CANCELLED',
+          error: `已达到单次运行 Token 预算上限 (${run.tokenBudget})`,
+          finishedAt: Date.now(),
+        })
+      }
+      if (queuedOrBlocked.length > 0) {
+        this.store.recordEvent({
+          runId,
+          actorBotId: MASTER_BOT_ID,
+          actorBotName: this.store.getBot(MASTER_BOT_ID)?.name ?? '总 Bot',
+          actorRole: 'master',
+          type: 'BUDGET_EXCEEDED',
+          message: `达到 Token 预算上限 (${run.tokenUsage?.totalTokens}/${run.tokenBudget})，已熔断未派发任务`,
+        })
+      }
+      await this.checkRunCompletion(runId)
+      return
+    }
+
     const allTasks = this.store.listTasksForRun(runId)
     const taskById = new Map(allTasks.map((t) => [t.id, t]))
 
-    // 1. Evaluate BLOCKED DAG tasks: unlock when all dependencies SUCCEEDED; cascade-fail if any dependency FAILED/CANCELLED
     for (const task of allTasks) {
       if (task.status !== 'BLOCKED') continue
       const deps = task.dependsOn.map((id) => taskById.get(id)).filter((d): d is TaskRecord => Boolean(d))
@@ -624,7 +704,6 @@ export class BotOrchestrator {
       }
     }
 
-    // 2. Dispatch QUEUED tasks
     const refreshedTasks = this.store.listTasksForRun(runId)
     const queued = refreshedTasks.filter((t) => t.status === 'QUEUED')
 
@@ -674,9 +753,9 @@ export class BotOrchestrator {
 
     const taskAbort = new AbortController()
     ctrl.taskAborts.set(taskId, taskAbort)
+    let progressTimer: ReturnType<typeof setInterval> | undefined
 
     try {
-      // Prepare optional Git Worktree isolation
       let execCwd = current.worktreePath || run.cwd
       let worktreePath = current.worktreePath
       let worktreeBranch = current.worktreeBranch
@@ -705,6 +784,7 @@ export class BotOrchestrator {
       const runningTask = this.store.updateTaskCas(current.id, current.revision, {
         status: 'RUNNING',
         startedAt: Date.now(),
+        liveOutput: undefined,
         worktreePath,
         worktreeBranch,
         error: undefined,
@@ -721,9 +801,8 @@ export class BotOrchestrator {
       })
 
       const masterAgent = await this.resolveLiveMasterAgent(run)
-      const { subagents } = this.getDshServices()
+      const { subagents, sessions } = this.getDshServices()
 
-      // Inject upstream dependency deliverables
       const allRunTasks = this.store.listTasksForRun(run.id)
       const upstreamContext = runningTask.dependsOn
         .map((depId) => allRunTasks.find((t) => t.id === depId))
@@ -741,7 +820,7 @@ export class BotOrchestrator {
         `[当前子任务] ${runningTask.title}`,
         `[执行要求]\n${runningTask.description}`,
         upstreamContext ? `[上游依赖交付产物]\n${upstreamContext}` : '',
-        runningTask.reworkFeedback ? `[上轮验收未通过，请重点修复以下问题]\n${runningTask.reworkFeedback}` : '',
+        runningTask.reworkFeedback ? `[上轮验收/审批未通过，请重点修复以下问题]\n${runningTask.reworkFeedback}` : '',
         '',
         '请直接专注于完成该子任务，最后给出清晰、可核验的执行结果摘要。',
       ]
@@ -769,14 +848,49 @@ export class BotOrchestrator {
         ...(agentOptions ? { agentOptions } : {}),
       })
 
+      const childSessionId = String(activation.childId)
       const latestBeforeChild = this.store.getTask(taskId)
       if (latestBeforeChild && latestBeforeChild.status === 'RUNNING') {
         this.store.updateTaskCas(latestBeforeChild.id, latestBeforeChild.revision, {
-          childSessionId: String(activation.childId),
+          childSessionId,
         })
       }
 
+      // Stream live progress from child session events when available
+      progressTimer = setInterval(() => {
+        try {
+          const sess = sessions?.get?.(childSessionId)
+          if (sess && typeof sess.snapshotEvents === 'function') {
+            const liveText = blocksToText(extractFinalAssistantBlocks(sess.snapshotEvents()))
+            if (liveText) this.store.setTaskLiveOutput(taskId, liveText)
+          }
+        } catch {
+          // Ignore stream polling failures
+        }
+      }, 450)
+      if (typeof progressTimer.unref === 'function') progressTimer.unref()
+
       const subResult = await activation.result
+      clearInterval(progressTimer)
+      progressTimer = undefined
+
+      // Capture token usage if child session is readable
+      try {
+        const childSess = sessions?.get?.(childSessionId)
+        if (childSess && typeof childSess.snapshotEvents === 'function') {
+          const usage = extractTokenUsage(childSess.snapshotEvents(), 0)
+          if (usage.totalTokens > 0) {
+            this.store.addRunTokens(run.id, usage)
+            const tNow = this.store.getTask(taskId)
+            if (tNow && tNow.status === 'RUNNING') {
+              this.store.updateTaskCas(tNow.id, tNow.revision, { tokenUsage: usage })
+            }
+          }
+        }
+      } catch {
+        // Ignore usage extraction failures
+      }
+
       let summary = blocksToText(subResult.output) || subResult.diagnostic || '任务已执行完成（无文本输出）'
       if (worktreePath) {
         const wtDiff = summarizeWorktreeChanges(worktreePath)
@@ -785,7 +899,6 @@ export class BotOrchestrator {
 
       const afterChild = this.store.getTask(taskId)
       if (!afterChild || afterChild.status === 'CANCELLED' || taskAbort.signal.aborted) return
-      // Watchdog may have already moved task back to QUEUED/FAILED
       if (afterChild.status !== 'RUNNING') return
 
       if (subResult.stopReason && subResult.stopReason !== 'completed' && subResult.stopReason !== 'end_turn') {
@@ -793,10 +906,13 @@ export class BotOrchestrator {
       }
 
       // ===== Verify-Fix Quality Gate =====
-      const needsVerify = Boolean(afterChild.verifyCommand || ((run.autoVerify || afterChild.requiresReview) && workerBot.id !== REVIEWER_BOT_ID))
+      const needsVerify = Boolean(
+        afterChild.verifyCommand || ((run.autoVerify || afterChild.requiresReview) && workerBot.id !== REVIEWER_BOT_ID),
+      )
       if (needsVerify) {
         const verifyingTask = this.store.updateTaskCas(afterChild.id, afterChild.revision, {
           status: 'VERIFYING',
+          liveOutput: undefined,
           resultSummary: summary.slice(0, 4000),
         })
 
@@ -853,7 +969,7 @@ export class BotOrchestrator {
                 verifyFailureMsg = revText.trim()
               }
             } catch {
-              // If reviewer spawn fails unexpectedly, fallback to command result rather than blocking pipeline
+              // Reviewer unavailable: keep command verification verdict
             }
           }
         }
@@ -901,8 +1017,30 @@ export class BotOrchestrator {
       const finalTarget = this.store.getTask(taskId)
       if (!finalTarget || (finalTarget.status !== 'RUNNING' && finalTarget.status !== 'VERIFYING')) return
 
+      // ===== HITL Approval Gate =====
+      if (finalTarget.requiresApproval) {
+        this.store.updateTaskCas(finalTarget.id, finalTarget.revision, {
+          status: 'WAIT_APPROVAL',
+          liveOutput: undefined,
+          resultSummary: summary.slice(0, 4000),
+        })
+        this.store.recordEvent({
+          runId: run.id,
+          taskId: finalTarget.id,
+          actorBotId: workerBot.id,
+          actorBotName: workerBot.name,
+          actorRole: workerBot.role,
+          targetBotId: MASTER_BOT_ID,
+          targetBotName: '人工审批',
+          type: 'TASK_WAIT_APPROVAL',
+          message: `「${finalTarget.title}」已完成执行与校验，等待人工审批确认（批准后解锁下游）`,
+        })
+        return
+      }
+
       this.store.updateTaskCas(finalTarget.id, finalTarget.revision, {
         status: 'SUCCEEDED',
+        liveOutput: undefined,
         resultSummary: summary.slice(0, 4000),
         finishedAt: Date.now(),
       })
@@ -929,6 +1067,7 @@ export class BotOrchestrator {
           this.store.updateTaskCas(latest.id, latest.revision, {
             status: 'QUEUED',
             assignedToBotId: null,
+            liveOutput: undefined,
             failedBotIds: nextFailedIds,
             reworkFeedback: `前次在「${workerBot.name}」执行失败：${msg.slice(0, 400)}`,
             dispatchReason: `失败自动故障转移：避开「${workerBot.name}」重新派单`,
@@ -945,6 +1084,7 @@ export class BotOrchestrator {
         } else {
           this.store.updateTaskCas(latest.id, latest.revision, {
             status: 'FAILED',
+            liveOutput: undefined,
             failedBotIds: nextFailedIds,
             error: msg.slice(0, 1000),
             finishedAt: Date.now(),
@@ -963,9 +1103,123 @@ export class BotOrchestrator {
         }
       }
     } finally {
+      if (progressTimer) clearInterval(progressTimer)
       ctrl.taskAborts.delete(taskId)
       await this.scheduleReadyTasks(run.id)
     }
+  }
+
+  async approveTask(taskId: string): Promise<TaskRecord> {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`未找到任务: ${taskId}`)
+    if (task.status !== 'WAIT_APPROVAL') {
+      throw new Error('仅处于 WAIT_APPROVAL 状态的任务可审批')
+    }
+    const updated = this.store.updateTaskCas(task.id, task.revision, {
+      status: 'SUCCEEDED',
+      finishedAt: Date.now(),
+    })
+    if (task.assignedToBotId) this.store.bumpBotStat(task.assignedToBotId, 'succeeded')
+    this.store.recordEvent({
+      runId: task.runId,
+      taskId: updated.id,
+      actorBotId: MASTER_BOT_ID,
+      actorBotName: '人工审批',
+      actorRole: 'system',
+      type: 'TASK_APPROVED',
+      message: `人工已批准「${updated.title}」，任务正式验收通过`,
+    })
+    if (!this.activeRuns.has(task.runId)) {
+      this.activeRuns.set(task.runId, { masterAbort: new AbortController(), taskAborts: new Map() })
+    }
+    await this.scheduleReadyTasks(task.runId)
+    return this.store.getTask(updated.id) ?? updated
+  }
+
+  async rejectTask(taskId: string, feedback?: string): Promise<TaskRecord> {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`未找到任务: ${taskId}`)
+    if (task.status !== 'WAIT_APPROVAL') {
+      throw new Error('仅处于 WAIT_APPROVAL 状态的任务可驳回')
+    }
+    const reason = feedback?.trim() || '人工审批驳回，请重新检查并完善交付产物'
+    const updated = this.store.updateTaskCas(task.id, task.revision, {
+      status: 'QUEUED',
+      assignedToBotId: null,
+      reworkCount: task.reworkCount + 1,
+      reworkFeedback: reason,
+      dispatchReason: `人工审批驳回返工：${reason.slice(0, 80)}`,
+    })
+    this.store.recordEvent({
+      runId: task.runId,
+      taskId: updated.id,
+      actorBotId: MASTER_BOT_ID,
+      actorBotName: '人工审批',
+      actorRole: 'system',
+      type: 'TASK_REJECTED',
+      message: `人工驳回「${updated.title}」进入返工：${reason}`,
+    })
+    if (!this.activeRuns.has(task.runId)) {
+      this.activeRuns.set(task.runId, { masterAbort: new AbortController(), taskAborts: new Map() })
+    }
+    await this.scheduleReadyTasks(task.runId)
+    return this.store.getTask(updated.id) ?? updated
+  }
+
+  mergeWorktree(taskId: string): { ok: boolean; message: string; task: TaskRecord } {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`未找到任务: ${taskId}`)
+    if (!task.worktreePath || !task.worktreeBranch) {
+      throw new Error('该任务未启用 Git Worktree 隔离分支')
+    }
+    const run = this.store.getRun(task.runId)
+    if (!run) throw new Error('未找到所属 Run')
+
+    const res = mergeTaskWorktree(run.cwd, task.worktreePath, task.worktreeBranch, task.title)
+    if (!res.ok) {
+      throw new Error(res.message)
+    }
+
+    const updated = this.store.updateTaskCas(task.id, task.revision, {
+      worktreeMerged: true,
+    })
+    this.store.recordEvent({
+      runId: run.id,
+      taskId: task.id,
+      actorBotId: MASTER_BOT_ID,
+      actorBotName: this.store.getBot(MASTER_BOT_ID)?.name ?? '总 Bot',
+      actorRole: 'master',
+      type: 'WORKTREE_MERGED',
+      message: res.message,
+    })
+    return { ok: true, message: res.message, task: updated }
+  }
+
+  cleanupWorktree(taskId: string): { ok: boolean; message: string; task: TaskRecord } {
+    const task = this.store.getTask(taskId)
+    if (!task) throw new Error(`未找到任务: ${taskId}`)
+    if (!task.worktreePath) {
+      throw new Error('该任务没有需要清理的 Worktree 目录')
+    }
+    const run = this.store.getRun(task.runId)
+    if (!run) throw new Error('未找到所属 Run')
+
+    const res = cleanupTaskWorktree(run.cwd, task.worktreePath, task.worktreeBranch)
+    if (!res.ok) throw new Error(res.message)
+
+    const updated = this.store.updateTaskCas(task.id, task.revision, {
+      worktreeCleaned: true,
+    })
+    this.store.recordEvent({
+      runId: run.id,
+      taskId: task.id,
+      actorBotId: MASTER_BOT_ID,
+      actorBotName: this.store.getBot(MASTER_BOT_ID)?.name ?? '总 Bot',
+      actorRole: 'master',
+      type: 'WORKTREE_CLEANED',
+      message: res.message,
+    })
+    return { ok: true, message: res.message, task: updated }
   }
 
   private async checkRunCompletion(runId: string): Promise<void> {
@@ -982,7 +1236,8 @@ export class BotOrchestrator {
         t.status === 'QUEUED' ||
         t.status === 'DISPATCHED' ||
         t.status === 'RUNNING' ||
-        t.status === 'VERIFYING',
+        t.status === 'VERIFYING' ||
+        t.status === 'WAIT_APPROVAL',
     )
     if (pending) return
 
@@ -992,6 +1247,9 @@ export class BotOrchestrator {
     try {
       const masterAgent = await this.resolveLiveMasterAgent(run)
       const { sessions } = this.getDshServices()
+      const startOffset =
+        typeof masterAgent.session?.snapshotEvents === 'function' ? masterAgent.session.snapshotEvents().length : 0
+
       const digest = tasks
         .map((t, idx) => {
           const botName = t.assignedToBotId ? (this.store.getBot(t.assignedToBotId)?.name ?? t.assignedToBotId) : '未分配'
@@ -1016,6 +1274,9 @@ export class BotOrchestrator {
       const events = typeof masterAgent.session?.snapshotEvents === 'function'
         ? masterAgent.session.snapshotEvents()
         : []
+      const sumUsage = extractTokenUsage(events, startOffset)
+      if (sumUsage.totalTokens > 0) this.store.addRunTokens(runId, sumUsage)
+
       const finalReport = blocksToText(extractFinalAssistantBlocks(events)) || digest
 
       const finalStatus = failedTasks.length === tasks.length ? 'failed' : 'completed'
@@ -1087,6 +1348,7 @@ export class BotOrchestrator {
     const updated = this.store.updateTaskCas(task.id, task.revision, {
       status: 'QUEUED',
       assignedToBotId: null,
+      liveOutput: undefined,
       failedBotIds: [],
       attempt: 0,
       reworkCount: 0,
@@ -1128,6 +1390,7 @@ export class BotOrchestrator {
       status: 'DISPATCHED',
       assignedByBotId: DISPATCHER_BOT_ID,
       assignedToBotId: targetBot.id,
+      liveOutput: undefined,
       attempt: latest.attempt + 1,
       error: undefined,
       finishedAt: undefined,
@@ -1161,6 +1424,10 @@ export class BotOrchestrator {
     const bot = this.store.getBot(botId)
     if (!bot) throw new Error(`未找到 Bot: ${botId}`)
 
+    if (this.activeChats.has(bot.id)) {
+      throw new Error(`「${bot.name}」正在回复上一条消息，请等待完成或点击「停止生成」`)
+    }
+
     const modelLabel =
       bot.provider && bot.model
         ? `${bot.provider}/${bot.model}${bot.reasoningEffort ? ` (${bot.reasoningEffort})` : ''}`
@@ -1170,6 +1437,13 @@ export class BotOrchestrator {
       sender: 'user',
       text,
     })
+
+    const chatCtrl: ActiveChatController = {
+      abort: new AbortController(),
+      startedAt: Date.now(),
+    }
+    this.activeChats.set(bot.id, chatCtrl)
+    this.liveChats.set(bot.id, { botId: bot.id, text: '', startedAt: chatCtrl.startedAt })
 
     try {
       const { sessionController, sessions } = this.getDshServices()
@@ -1185,20 +1459,20 @@ export class BotOrchestrator {
         isFirstTurn = true
       }
 
-      const resolved = await sessionController.resolveAgent(sessionId)
+      let resolved = await sessionController.resolveAgent(sessionId)
       if (!resolved || ('error' in resolved && resolved.error) || !resolved.agent) {
         const created = await sessionController.create({ cwd })
         sessionId = String(created.sessionId)
         this.store.setBotChatSession(bot.id, sessionId)
         isFirstTurn = true
-        const retryResolved = await sessionController.resolveAgent(sessionId)
-        if (!retryResolved || !retryResolved.agent) {
+        resolved = await sessionController.resolveAgent(sessionId)
+        if (!resolved || !resolved.agent) {
           throw new Error(`无法启动 ${bot.name} 的对话会话`)
         }
-        return await this.runBotChatTurn(bot, retryResolved.agent, sessions, text, isFirstTurn, modelLabel)
       }
 
-      return await this.runBotChatTurn(bot, resolved.agent, sessions, text, isFirstTurn, modelLabel)
+      chatCtrl.agent = resolved.agent
+      return await this.runBotChatTurn(bot, resolved.agent, sessions, text, isFirstTurn, chatCtrl, modelLabel)
     } catch (error) {
       const msg = error instanceof Error ? error.message : String(error)
       const errReply = this.store.appendChatMessage(bot.id, {
@@ -1208,7 +1482,23 @@ export class BotOrchestrator {
         modelLabel,
       })
       return { reply: errReply }
+    } finally {
+      this.activeChats.delete(bot.id)
+      this.liveChats.delete(bot.id)
     }
+  }
+
+  abortBotChat(botId: string): boolean {
+    const ctrl = this.activeChats.get(botId)
+    if (!ctrl) return false
+    ctrl.abort.abort()
+    try {
+      ctrl.agent?.abort?.()
+      ctrl.agent?.cancel?.()
+    } catch {
+      // Ignore optional cancel hooks
+    }
+    return true
   }
 
   private async runBotChatTurn(
@@ -1217,6 +1507,7 @@ export class BotOrchestrator {
     sessions: { flush?: (session: unknown) => Promise<boolean> } | undefined,
     userText: string,
     isFirstTurn: boolean,
+    chatCtrl: ActiveChatController,
     modelLabel?: string,
   ): Promise<{ reply: BotChatMessage }> {
     if (bot.provider && bot.model && typeof agent.model?.select === 'function') {
@@ -1231,6 +1522,8 @@ export class BotOrchestrator {
       }
       agent.model.select(selected)
     }
+
+    const baseOffset = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents().length : 0
 
     let promptText = userText
     if (isFirstTurn) {
@@ -1258,10 +1551,45 @@ export class BotOrchestrator {
 
     agent.followup(makeUserMessage(promptText))
     await sessions?.flush?.(agent.session).catch(() => false)
-    await agent.whenIdle()
 
-    const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents() : []
-    const replyText = blocksToText(extractFinalAssistantBlocks(events)) || '（无文本回复）'
+    // Poll partial stream chunks for smooth real-time UI feedback while awaiting idle or abort
+    const streamPoll = setInterval(() => {
+      try {
+        if (typeof agent.session?.snapshotEvents === 'function') {
+          const slice = agent.session.snapshotEvents().slice(baseOffset)
+          const partial = blocksToText(extractFinalAssistantBlocks(slice))
+          if (partial) {
+            this.liveChats.set(bot.id, { botId: bot.id, text: partial, startedAt: chatCtrl.startedAt })
+          }
+        }
+      } catch {
+        // Ignore
+      }
+    }, 250)
+    if (typeof streamPoll.unref === 'function') streamPoll.unref()
+
+    const abortPromise = new Promise<'aborted'>((resolve) => {
+      if (chatCtrl.abort.signal.aborted) resolve('aborted')
+      else chatCtrl.abort.signal.addEventListener('abort', () => resolve('aborted'), { once: true })
+    })
+
+    let aborted = false
+    try {
+      const winner = await Promise.race([
+        Promise.resolve(agent.whenIdle()).then(() => 'idle' as const),
+        abortPromise,
+      ])
+      aborted = winner === 'aborted'
+    } finally {
+      clearInterval(streamPoll)
+    }
+
+    const events = typeof agent.session?.snapshotEvents === 'function' ? agent.session.snapshotEvents().slice(baseOffset) : []
+    const partial = blocksToText(extractFinalAssistantBlocks(events)) || this.liveChats.get(bot.id)?.text || ''
+    const replyText = aborted
+      ? (partial ? `${partial}\n\n（已停止生成）` : '（已停止生成）')
+      : (partial || '（无文本回复）')
+
     const reply = this.store.appendChatMessage(bot.id, {
       sender: 'bot',
       text: replyText,
@@ -1286,10 +1614,12 @@ export class BotOrchestrator {
         t.status === 'QUEUED' ||
         t.status === 'DISPATCHED' ||
         t.status === 'RUNNING' ||
-        t.status === 'VERIFYING'
+        t.status === 'VERIFYING' ||
+        t.status === 'WAIT_APPROVAL'
       ) {
         this.store.updateTaskCas(t.id, t.revision, {
           status: 'CANCELLED',
+          liveOutput: undefined,
           finishedAt: Date.now(),
           error: '用户手动终止运行',
         })

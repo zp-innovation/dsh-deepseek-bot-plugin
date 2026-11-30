@@ -105,6 +105,48 @@ export function upsertProjectMemory(input: {
   })
 }
 
+export function abortBotChat(botId: string): Promise<{ aborted: boolean; snapshot: ControlTowerSnapshot }> {
+  return requestJson(`${BASE}/chat/abort`, {
+    method: 'POST',
+    body: JSON.stringify({ botId }),
+  })
+}
+
+export function approveTask(taskId: string): Promise<{ task: TaskRecord; snapshot: ControlTowerSnapshot }> {
+  return requestJson(`${BASE}/tasks/approve`, {
+    method: 'POST',
+    body: JSON.stringify({ taskId }),
+  })
+}
+
+export function rejectTask(
+  taskId: string,
+  feedback?: string,
+): Promise<{ task: TaskRecord; snapshot: ControlTowerSnapshot }> {
+  return requestJson(`${BASE}/tasks/reject`, {
+    method: 'POST',
+    body: JSON.stringify({ taskId, feedback }),
+  })
+}
+
+export function mergeTaskWorktreeApi(
+  taskId: string,
+): Promise<{ ok: boolean; message: string; task: TaskRecord; snapshot: ControlTowerSnapshot }> {
+  return requestJson(`${BASE}/tasks/merge-worktree`, {
+    method: 'POST',
+    body: JSON.stringify({ taskId }),
+  })
+}
+
+export function cleanupTaskWorktreeApi(
+  taskId: string,
+): Promise<{ ok: boolean; message: string; task: TaskRecord; snapshot: ControlTowerSnapshot }> {
+  return requestJson(`${BASE}/tasks/cleanup-worktree`, {
+    method: 'POST',
+    body: JSON.stringify({ taskId }),
+  })
+}
+
 export function clearEvents(): Promise<{ snapshot: ControlTowerSnapshot }> {
   return requestJson(`${BASE}/events/clear`, {
     method: 'POST',

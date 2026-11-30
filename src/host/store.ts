@@ -10,9 +10,11 @@ import type {
   ControlTowerSnapshot,
   DispatchEvent,
   EngineStatus,
+  LiveChatStream,
   ProjectMemoryRecord,
   RunRecord,
   TaskRecord,
+  TokenUsage,
   UpsertBotInput,
 } from '../shared/types.ts'
 
@@ -37,6 +39,7 @@ export interface CreateTaskBlueprint {
   dependsOnIndices?: number[]
   verifyCommand?: string
   requiresReview?: boolean
+  requiresApproval?: boolean
   timeoutMs?: number
 }
 
@@ -72,7 +75,7 @@ function defaultBots(ts: number): BotProfile[] {
       name: '分配 Bot · Dispatcher',
       role: 'dispatcher',
       parentBotId: MASTER_BOT_ID,
-      description: '专职任务调度员：依据能力标签、并发负载与历史健康度派单，并在超时/失败时自动故障转移。',
+      description: '专职任务调度员：依据能力标签、并发负载与历史健康度派单，并在失败或超时时自动故障转移。',
       capabilities: ['routing', 'scheduling', 'load-balancing', 'failover'],
       systemPrompt:
         '你是专职分配工作的 Bot（Dispatcher）。你受总 Bot 管辖，负责为每项已解锁任务选择最优的任务 Bot，并记录清晰的派单依据。',
@@ -177,7 +180,7 @@ export class BotControlStore {
           }
         }
       } catch {
-        // Fallback to clean state if unreadable
+        // Fallback cleanly
       }
     }
 
@@ -215,9 +218,11 @@ export class BotControlStore {
         task.status === 'DISPATCHED' ||
         task.status === 'QUEUED' ||
         task.status === 'VERIFYING' ||
+        task.status === 'WAIT_APPROVAL' ||
         task.status === 'BLOCKED'
       ) {
         task.status = 'FAILED'
+        task.liveOutput = undefined
         task.error = '宿主进程重启，中断了未完成的任务（可点击重试继续执行）'
         task.revision += 1
         task.updatedAt = ts
@@ -487,7 +492,13 @@ export class BotControlStore {
   createRun(
     goal: string,
     cwd: string,
-    opts?: { isolateWorktree?: boolean; autoVerify?: boolean; taskTimeoutMs?: number },
+    opts?: {
+      isolateWorktree?: boolean
+      autoVerify?: boolean
+      requireApproval?: boolean
+      taskTimeoutMs?: number
+      tokenBudget?: number
+    },
   ): RunRecord {
     const ts = nowMs()
     const run: RunRecord = {
@@ -498,7 +509,10 @@ export class BotControlStore {
       dispatcherBotId: DISPATCHER_BOT_ID,
       isolateWorktree: Boolean(opts?.isolateWorktree),
       autoVerify: Boolean(opts?.autoVerify),
+      requireApproval: Boolean(opts?.requireApproval),
       taskTimeoutMs: opts?.taskTimeoutMs && opts.taskTimeoutMs >= 1000 ? opts.taskTimeoutMs : DEFAULT_TASK_TIMEOUT_MS,
+      tokenBudget: opts?.tokenBudget && opts.tokenBudget > 0 ? opts.tokenBudget : undefined,
+      tokenUsage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
       status: 'planning',
       createdAt: ts,
       updatedAt: ts,
@@ -518,11 +532,25 @@ export class BotControlStore {
 
   updateRun(
     runId: string,
-    patch: Partial<Pick<RunRecord, 'status' | 'masterSessionId' | 'finalReport' | 'error' | 'finishedAt'>>,
+    patch: Partial<Pick<RunRecord, 'status' | 'masterSessionId' | 'finalReport' | 'error' | 'finishedAt' | 'tokenUsage'>>,
   ): RunRecord {
     const run = this.state.runs.find((r) => r.id === runId)
     if (!run) throw new Error(`未找到 Run: ${runId}`)
     Object.assign(run, patch, { updatedAt: nowMs() })
+    this.persist()
+    return { ...run }
+  }
+
+  addRunTokens(runId: string, delta: TokenUsage): RunRecord | undefined {
+    const run = this.state.runs.find((r) => r.id === runId)
+    if (!run) return undefined
+    const prev = run.tokenUsage ?? { inputTokens: 0, outputTokens: 0, totalTokens: 0 }
+    run.tokenUsage = {
+      inputTokens: prev.inputTokens + delta.inputTokens,
+      outputTokens: prev.outputTokens + delta.outputTokens,
+      totalTokens: prev.totalTokens + delta.totalTokens,
+    }
+    run.updatedAt = nowMs()
     this.persist()
     return { ...run }
   }
@@ -535,11 +563,11 @@ export class BotControlStore {
     runId: string,
     items: CreateTaskBlueprint[],
     defaultTimeoutMs = DEFAULT_TASK_TIMEOUT_MS,
+    defaultApproval = false,
   ): TaskRecord[] {
     const ts = nowMs()
     const ids = items.map(() => `tsk_${randomUUID().slice(0, 10)}`)
 
-    // Resolve 0-based dependency indices cleanly & prevent self-dependency or cycles
     const depMatrix = items.map((item, idx) => {
       const raw = Array.isArray(item.dependsOnIndices) ? item.dependsOnIndices : []
       return raw
@@ -547,7 +575,6 @@ export class BotControlStore {
         .filter((d, pos, arr) => arr.indexOf(d) === pos)
     })
 
-    // Break cycles defensively if an LLM outputs circular indices (keep only backward edges if cycle detected)
     const visiting = new Set<number>()
     const visited = new Set<number>()
     const cleanDeps = depMatrix.map((d) => [...d])
@@ -577,6 +604,7 @@ export class BotControlStore {
         dependsOn,
         verifyCommand: item.verifyCommand?.trim() || undefined,
         requiresReview: Boolean(item.requiresReview),
+        requiresApproval: item.requiresApproval ?? defaultApproval,
         reworkCount: 0,
         maxRework: 2,
         timeoutMs: item.timeoutMs && item.timeoutMs >= 1000 ? item.timeoutMs : defaultTimeoutMs,
@@ -630,6 +658,12 @@ export class BotControlStore {
     return { ...task }
   }
 
+  setTaskLiveOutput(taskId: string, text: string): void {
+    const task = this.state.tasks.find((t) => t.id === taskId)
+    if (!task || task.status !== 'RUNNING') return
+    task.liveOutput = text.slice(-1500)
+  }
+
   bumpBotStat(botId: string, kind: 'assigned' | 'succeeded' | 'failed'): void {
     const bot = this.state.bots.find((b) => b.id === botId)
     if (!bot) return
@@ -644,7 +678,10 @@ export class BotControlStore {
     return this.state.tasks.filter(
       (t) =>
         t.assignedToBotId === botId &&
-        (t.status === 'DISPATCHED' || t.status === 'RUNNING' || t.status === 'VERIFYING'),
+        (t.status === 'DISPATCHED' ||
+          t.status === 'RUNNING' ||
+          t.status === 'VERIFYING' ||
+          t.status === 'WAIT_APPROVAL'),
     ).length
   }
 
@@ -653,7 +690,10 @@ export class BotControlStore {
     this.persist()
   }
 
-  snapshot(engine: EngineStatus): ControlTowerSnapshot {
+  snapshot(
+    engine: EngineStatus,
+    liveChats: Record<string, LiveChatStream> = {},
+  ): ControlTowerSnapshot {
     const loads: BotLiveLoad[] = this.state.bots.map((bot) => {
       if (!bot.enabled) {
         return { botId: bot.id, activeTasks: 0, status: 'offline' }
@@ -685,6 +725,7 @@ export class BotControlStore {
       chats: Object.fromEntries(
         Object.entries(this.state.chats ?? {}).map(([k, arr]) => [k, arr.map((m) => ({ ...m }))]),
       ),
+      liveChats: { ...liveChats },
       projectMemories: Object.fromEntries(
         Object.entries(this.state.projectMemories ?? {}).map(([k, m]) => [
           k,

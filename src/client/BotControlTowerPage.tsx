@@ -24,12 +24,17 @@ import type {
   TaskStatus,
 } from '../shared/types.ts'
 import {
+  abortBotChat,
+  approveTask,
   cancelRun,
+  cleanupTaskWorktreeApi,
   clearBotChat,
   clearEvents,
   deleteBot,
   fetchSnapshot,
+  mergeTaskWorktreeApi,
   reassignTask,
+  rejectTask,
   retryTask,
   sendBotChat,
   startRun,
@@ -109,6 +114,7 @@ function taskStatusDot(status: TaskStatus): StateDotState {
     case 'BLOCKED':
     case 'QUEUED':
     case 'CREATED':
+    case 'WAIT_APPROVAL':
       return 'warning'
     case 'SUCCEEDED':
       return 'done'
@@ -129,6 +135,7 @@ function taskStatusTone(status: TaskStatus): TagTone {
     case 'BLOCKED':
     case 'QUEUED':
     case 'CREATED':
+    case 'WAIT_APPROVAL':
       return 'warning'
     case 'FAILED':
     case 'CANCELLED':
@@ -177,6 +184,8 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
   const [preferredBotId, setPreferredBotId] = useState('')
   const [isolateWorktree, setIsolateWorktree] = useState(true)
   const [autoVerify, setAutoVerify] = useState(true)
+  const [requireApproval, setRequireApproval] = useState(false)
+  const [notice, setNotice] = useState<string | null>(null)
   const [submittingRun, setSubmittingRun] = useState(false)
   const [selectedRunId, setSelectedRunId] = useState<string | null>(null)
   const [memoryModalOpen, setMemoryModalOpen] = useState(false)
@@ -216,12 +225,13 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
   }, [snapshot])
 
   useEffect(() => {
-    const intervalMs = hasActiveWork ? 1200 : 5000
+    const hasLiveChat = sendingChat || Object.keys(snapshot?.liveChats ?? {}).length > 0
+    const intervalMs = hasLiveChat ? 500 : hasActiveWork ? 1000 : 5000
     const timer = window.setInterval(() => {
       void reload()
     }, intervalMs)
     return () => window.clearInterval(timer)
-  }, [hasActiveWork, reload])
+  }, [hasActiveWork, reload, sendingChat, snapshot?.liveChats])
 
   const botMap = useMemo(() => {
     const map = new Map<string, BotProfile>()
@@ -313,6 +323,7 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
         preferredBotId: preferred,
         isolateWorktree,
         autoVerify,
+        requireApproval,
       })
       setSnapshot(res.snapshot)
       setSelectedRunId(res.run.id)
@@ -376,6 +387,54 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
     }
   }
 
+  const handleAbortChat = async () => {
+    if (!activeChatBot) return
+    try {
+      const res = await abortBotChat(activeChatBot.id)
+      setSnapshot(res.snapshot)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleApproveTask = async (taskId: string) => {
+    try {
+      const res = await approveTask(taskId)
+      setSnapshot(res.snapshot)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleRejectTask = async (taskId: string) => {
+    try {
+      const res = await rejectTask(taskId, '人工审批驳回，请核对细节并修正')
+      setSnapshot(res.snapshot)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleMergeWorktree = async (taskId: string) => {
+    try {
+      const res = await mergeTaskWorktreeApi(taskId)
+      setSnapshot(res.snapshot)
+      setNotice(res.message)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleCleanupWorktree = async (taskId: string) => {
+    try {
+      const res = await cleanupTaskWorktreeApi(taskId)
+      setSnapshot(res.snapshot)
+      setNotice(res.message)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const handleClearChat = async () => {
     if (!activeChatBot) return
     try {
@@ -398,6 +457,7 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
         preferredBotId: preferredBotId || undefined,
         isolateWorktree,
         autoVerify,
+        requireApproval,
       })
       setSnapshot(res.snapshot)
       setSelectedRunId(res.run.id)
@@ -603,6 +663,19 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
           <Button size="sm" variant="ghost" onClick={() => setError(null)}>关闭</Button>
         </div>
       )}
+      {notice && (
+        <div
+          className="dsbot-banner-error"
+          style={{
+            borderColor: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 35%, transparent)',
+            background: 'color-mix(in srgb, var(--dsw-alias-state-business-primary, #4d6bfe) 10%, transparent)',
+            color: 'var(--dsw-alias-label-primary)',
+          }}
+        >
+          <span>{notice}</span>
+          <Button size="sm" variant="ghost" onClick={() => setNotice(null)}>知道了</Button>
+        </div>
+      )}
 
       {loading && !snapshot ? (
         <div className="dsbot-empty">正在加载 DeepSeek Bot...</div>
@@ -763,11 +836,19 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                       )
                     )}
 
-                    {sendingChat && (
+                    {(sendingChat || snapshot?.liveChats?.[activeChatBot.id]) && (
                       <div className="dsbot-msg-bot-row">
-                        <div className="dsbot-msg-meta">{activeChatBot.name} 正在思考生成中...</div>
-                        <div className="dsbot-msg-bot-card" style={{ color: 'var(--dsw-alias-label-secondary)' }}>
-                          正在调用模型生成回复，请稍候...
+                        <div className="dsbot-msg-meta">{activeChatBot.name} 正在实时输出...</div>
+                        <div className="dsbot-msg-bot-card">
+                          {snapshot?.liveChats?.[activeChatBot.id]?.text ? (
+                            <MarkdownText
+                              text={snapshot.liveChats[activeChatBot.id].text}
+                              streaming
+                              labels={MARKDOWN_LABELS}
+                            />
+                          ) : (
+                            <span style={{ color: 'var(--dsw-alias-label-secondary)' }}>正在思考并准备回复...</span>
+                          )}
                         </div>
                       </div>
                     )}
@@ -866,14 +947,25 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                         >
                           {submittingRun ? '派发中...' : '派发给团队执行'}
                         </Button>
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          disabled={sendingChat || !chatInput.trim()}
-                          onClick={() => void handleSendChat()}
-                        >
-                          {sendingChat ? '思考中...' : '发送消息'}
-                        </Button>
+                        {sendingChat ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            icon={<IconStopFillRegular size={12} />}
+                            onClick={() => void handleAbortChat()}
+                          >
+                            停止生成
+                          </Button>
+                        ) : (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            disabled={!chatInput.trim()}
+                            onClick={() => void handleSendChat()}
+                          >
+                            发送消息
+                          </Button>
+                        )}
                       </div>
                     </div>
                   </div>
@@ -1020,9 +1112,11 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                   </div>
                   <div style={{ display: 'flex', gap: 18, flexWrap: 'wrap', alignItems: 'center', fontSize: 12, color: 'var(--dsw-alias-label-secondary)' }}>
                     <Switch checked={autoVerify} label="开启质量验收门禁（Verify-Fix 自动返工）" onChange={setAutoVerify} />
-                    <span>开启质量验收门禁（Verify-Fix 自动返工）</span>
+                    <span>质量验收门禁（Verify-Fix）</span>
                     <Switch checked={isolateWorktree} label="开启 Git Worktree 隔离（防并发写冲突）" onChange={setIsolateWorktree} />
-                    <span>开启 Git Worktree 隔离（防并发写冲突）</span>
+                    <span>Git Worktree 隔离</span>
+                    <Switch checked={requireApproval} label="完成后需人工审批确认" onChange={setRequireApproval} />
+                    <span>人工审批闸门（HITL）</span>
                   </div>
                 </section>
 
@@ -1076,6 +1170,9 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                                   总 Bot 目标：{currentRun.goal}
                                 </span>
                                 <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                  {currentRun.tokenUsage && currentRun.tokenUsage.totalTokens > 0 && (
+                                    <Tag tone="neutral">{currentRun.tokenUsage.totalTokens.toLocaleString()} tokens</Tag>
+                                  )}
                                   <Tag tone={currentRun.status === 'completed' ? 'success' : currentRun.status === 'failed' ? 'danger' : 'info'}>
                                     {runStatusLabel(currentRun.status)}
                                   </Tag>
@@ -1149,6 +1246,27 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                                     )}
 
                                     <div className="dsbot-task-actions">
+                                      {task.status === 'WAIT_APPROVAL' && (
+                                        <>
+                                          <Button size="sm" variant="primary" onClick={() => void handleApproveTask(task.id)}>
+                                            批准通过
+                                          </Button>
+                                          <Button size="sm" variant="outline" onClick={() => void handleRejectTask(task.id)}>
+                                            驳回返工
+                                          </Button>
+                                        </>
+                                      )}
+                                      {task.worktreeBranch && !task.worktreeMerged && !task.worktreeCleaned && task.status === 'SUCCEEDED' && (
+                                        <Button size="sm" variant="primary" onClick={() => void handleMergeWorktree(task.id)}>
+                                          合入主分支
+                                        </Button>
+                                      )}
+                                      {task.worktreePath && !task.worktreeCleaned && (
+                                        <Button size="sm" variant="outline" onClick={() => void handleCleanupWorktree(task.id)}>
+                                          {task.worktreeMerged ? '清理 Worktree' : '丢弃并清理 Worktree'}
+                                        </Button>
+                                      )}
+                                      {task.worktreeMerged && <Tag tone="success">已合入主分支</Tag>}
                                       {task.childSessionId && openSession && (
                                         <Button size="sm" variant="outline" onClick={() => openSession(task.childSessionId!)}>
                                           查看任务 Bot 会话
