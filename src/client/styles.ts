@@ -185,11 +185,12 @@ export const DEEPSEEK_BOT_CSS = `
 }
 
 .dsbot-chat-column {
-  max-width: 820px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
   display: flex;
   flex-direction: column;
-  gap: 18px;
+  gap: 16px;
 }
 
 .dsbot-msg-user-row {
@@ -265,8 +266,10 @@ export const DEEPSEEK_BOT_CSS = `
 }
 
 .dsbot-chat-composer-box {
-  max-width: 820px;
-  margin: 0 auto;
+  width: 100%;
+  max-width: 100%;
+  margin: 0;
+  box-sizing: border-box;
   border: 1px solid var(--dsw-alias-border-l2, rgba(128, 128, 128, 0.26));
   border-radius: 14px;
   padding: 10px 12px;

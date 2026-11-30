@@ -325,6 +325,57 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
     }
   }
 
+  const handleInlineBotModelChange = async (bot: BotProfile, rawValue: string) => {
+    setError(null)
+    let provider: string | undefined
+    let model: string | undefined
+    if (rawValue) {
+      const idx = rawValue.indexOf('::')
+      provider = rawValue.slice(0, idx)
+      model = rawValue.slice(idx + 2)
+    }
+    try {
+      const res = await upsertBot({
+        id: bot.id,
+        name: bot.name,
+        role: bot.role === 'dispatcher' ? 'dispatcher' : undefined,
+        description: bot.description,
+        capabilities: bot.capabilities,
+        systemPrompt: bot.systemPrompt,
+        maxConcurrency: bot.maxConcurrency,
+        enabled: bot.enabled,
+        provider,
+        model,
+        reasoningEffort: undefined,
+      })
+      setSnapshot(res.snapshot)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
+  const handleInlineBotEffortChange = async (bot: BotProfile, effort: string) => {
+    setError(null)
+    try {
+      const res = await upsertBot({
+        id: bot.id,
+        name: bot.name,
+        role: bot.role === 'dispatcher' ? 'dispatcher' : undefined,
+        description: bot.description,
+        capabilities: bot.capabilities,
+        systemPrompt: bot.systemPrompt,
+        maxConcurrency: bot.maxConcurrency,
+        enabled: bot.enabled,
+        provider: bot.provider,
+        model: bot.model,
+        reasoningEffort: effort || undefined,
+      })
+      setSnapshot(res.snapshot)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err))
+    }
+  }
+
   const handleClearChat = async () => {
     if (!activeChatBot) return
     try {
@@ -739,24 +790,71 @@ export function BotControlTowerPage({ openSession }: BotControlTowerInjected) {
                       }}
                     />
                     <div className="dsbot-chat-composer-bar">
-                      <select
-                        className="dsbot-select"
-                        style={{ height: 30, fontSize: 12, maxWidth: 320 }}
-                        value={selectedCwd}
-                        onChange={(e) => setSelectedCwd(e.target.value)}
-                        title="关联工作目录"
-                      >
-                        {snapshot?.engine.workspaces.map((ws) => (
-                          <option key={ws.id} value={ws.path}>
-                            工作区：{ws.title}
+                      <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', flex: 1, minWidth: 0 }}>
+                        <select
+                          className="dsbot-select"
+                          style={{ height: 30, fontSize: 12, maxWidth: 240 }}
+                          value={selectedCwd}
+                          onChange={(e) => setSelectedCwd(e.target.value)}
+                          title="关联工作目录"
+                        >
+                          {snapshot?.engine.workspaces.map((ws) => (
+                            <option key={ws.id} value={ws.path}>
+                              工作区：{ws.title}
+                            </option>
+                          ))}
+                          {(!snapshot?.engine.workspaces.length || !snapshot.engine.workspaces.some((w) => w.path === selectedCwd)) && (
+                            <option value={selectedCwd || snapshot?.engine.defaultCwd || ''}>
+                              目录：{selectedCwd || snapshot?.engine.defaultCwd || '默认目录'}
+                            </option>
+                          )}
+                        </select>
+
+                        <select
+                          className="dsbot-select"
+                          style={{ height: 30, fontSize: 12, maxWidth: 280 }}
+                          value={activeChatBot.provider && activeChatBot.model ? `${activeChatBot.provider}::${activeChatBot.model}` : ''}
+                          onChange={(e) => void handleInlineBotModelChange(activeChatBot, e.target.value)}
+                          title="切换当前 Bot 使用的模型"
+                        >
+                          <option value="">
+                            模型：跟随默认
+                            {snapshot?.engine.defaultModel
+                              ? ` (${snapshot.engine.defaultModel.model})`
+                              : ''}
                           </option>
-                        ))}
-                        {(!snapshot?.engine.workspaces.length || !snapshot.engine.workspaces.some((w) => w.path === selectedCwd)) && (
-                          <option value={selectedCwd || snapshot?.engine.defaultCwd || ''}>
-                            目录：{selectedCwd || snapshot?.engine.defaultCwd || '默认目录'}
-                          </option>
-                        )}
-                      </select>
+                          {(snapshot?.engine.modelCatalog ?? []).map((grp) => (
+                            <optgroup key={grp.providerId} label={grp.providerName}>
+                              {grp.models.map((m) => (
+                                <option key={`${grp.providerId}::${m.id}`} value={`${grp.providerId}::${m.id}`}>
+                                  {grp.providerName} · {m.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          ))}
+                        </select>
+
+                        {(() => {
+                          const grp = snapshot?.engine.modelCatalog.find((g) => g.providerId === activeChatBot.provider)
+                          const modelInfo = grp?.models.find((m) => m.id === activeChatBot.model)
+                          const efforts = modelInfo?.efforts ?? []
+                          if (!activeChatBot.provider || !activeChatBot.model || efforts.length === 0) return null
+                          return (
+                            <select
+                              className="dsbot-select"
+                              style={{ height: 30, fontSize: 12, width: 110 }}
+                              value={activeChatBot.reasoningEffort ?? ''}
+                              onChange={(e) => void handleInlineBotEffortChange(activeChatBot, e.target.value)}
+                              title="切换当前 Bot 思考深度"
+                            >
+                              <option value="">默认深度</option>
+                              {efforts.map((eff) => (
+                                <option key={eff} value={eff}>{eff}</option>
+                              ))}
+                            </select>
+                          )
+                        })()}
+                      </div>
 
                       <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
                         <Button
